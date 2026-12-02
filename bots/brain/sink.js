@@ -32,12 +32,15 @@ class Sink {
   dumpAt(g) { return this.isOrbital(g) ? this.S.dumpAt : this.S.tradeDumpAt || this.S.dumpAt; }
   canRebuild() { return this.m.can(this.m.stationView(), this.config.orbital.storage.rebuildCost); }
 
-  // Jettison one slot of goods it bought (and rebuild it). `force`: the fullest one, whatever it holds.
+  // Jettison one slot of goods it bought (and rebuild it). `force`: make room for the next buy — the fullest slot it bought
+  // goes first, or (when switched onto an existing full station) the least-full non-KEEP slot.
   async dump(force = false) {
     const m = this.m;
-    const mine = this.slots().filter((s) => s.state === 'open' && s.resource && this.k.goods.includes(s.resource) && s.kind !== 'hc' && s.amount >= 1);
+    const open = this.slots().filter((s) => s.state === 'open' && s.resource && s.kind !== 'hc' && !KEEP.has(s.resource));
+    const mine = open.filter((s) => this.k.goods.includes(s.resource) && s.amount >= 1);
     // (forced: the slot that has gathered most towards its dump goes)
-    const s = mine.filter((x) => force || x.amount >= this.dumpAt(x.resource)).sort((a, b) => b.amount / this.dumpAt(b.resource) - a.amount / this.dumpAt(a.resource))[0];
+    let s = mine.filter((x) => force || x.amount >= this.dumpAt(x.resource)).sort((a, b) => b.amount / this.dumpAt(b.resource) - a.amount / this.dumpAt(a.resource))[0];
+    if (!s && force) s = open.sort((a, b) => a.amount - b.amount)[0];
     if (!s || !this.canRebuild()) return false;
     if (!await m.act('jettison', { slot: s.idx })) return false;
     this.k.dumped += s.amount;

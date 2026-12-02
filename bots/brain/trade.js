@@ -50,16 +50,22 @@ class Trade {
     return out;
   }
 
-  // Trade goods sold in orbit travel Free Port -> Core by route, then up a link (the orbit module raises the link).
+  // Trade goods sold in orbit (or needed by the foundry / global project) travel Free Port -> Core by route, then up a link.
   async feed(goods) {
     const m = this.m;
     const fp = m.byType('freeport');
     if (!fp || !this.G.every(10)) return;
+    const core = m.core();
     for (const g of goods) {
       if (!this.isTrade(g) || LAUNCH_GOODS.includes(g)) continue;
-      const keep = LAUNCH_INPUTS.includes(g) ? 200 : 20;
-      const cur = m.route(fp, m.core(), g);
-      if (!cur) await this.G.routes([['freeport', 'core', g, 4, keep]]);
+      const keep = LAUNCH_INPUTS.includes(g) ? 100 : 20;
+      const cur = m.route(fp, core, g);
+      if (!cur || cur.reserve > keep) await this.G.routes([['freeport', 'core', g, 4, keep]]);
+      // if the route could not be opened (link full or route cap), ship a batch by truck so orbital trade does not stall
+      if (m.amount(core, g) < 20 && m.amount(fp, g) >= keep + 20 && !m.shipments().some((s) => s.toDistrict === core.id && s.resource === g)) {
+        const qty = Math.min(120, Math.floor(m.amount(fp, g) - keep), this.config.logistics.shipmentMax);
+        if (qty >= 10) await m.act('shipment', { from: fp.id, to: core.id, resource: g, qty });
+      }
     }
   }
 
@@ -87,16 +93,20 @@ class Trade {
     let goods = this.chooseSelling();
     const p = this.m.v.orbital.project;
     const projectGoods = this.P.projects > 0 && p && p.status === 'active' ? Object.keys(p.needs || {}) : [];
-    await this.feed([...new Set([...goods, ...projectGoods])]);
+    const run = (this.mem.orbit || {}).run;
+    const runGoods = run && this.config.orbitalRecipes[run.good] ? Object.keys(this.config.orbitalRecipes[run.good].inputsPerTick).filter((r) => this.isTrade(r)) : [];
+    await this.feed([...new Set([...goods, ...projectGoods, ...runGoods])]);
     if (this.P.projects >= 0.5) goods = goods.filter((g) => !projectGoods.includes(g));
     const mine = mk.orders || [];
     let open = mine.length;
+    const saving = (this.mem.orbit && this.mem.orbit.saving) || {};
     for (const g of goods) {
       if (open >= mk.maxOpenOrders - 2) break;
       if (mine.filter((o) => o.resource === g && o.side === 'sell').length >= 2) continue;
       const fixedKeep = { frames: 150, fittings: 100 }[g] || 0;
       const launchKeep = m.launchReserve()[g] || 0; // the station's next ring is paid in these
-      const avail = Math.floor(m.amount(this.sd(), g) - Math.max(this.P.orbitSell.keep && !this.isOrbital(g) ? this.P.orbitSell.keep : 0, fixedKeep, launchKeep));
+      const saveKeep = saving[g] || 0;
+      const avail = Math.floor(m.amount(this.sd(), g) - Math.max(this.P.orbitSell.keep && !this.isOrbital(g) ? this.P.orbitSell.keep : 0, fixedKeep, launchKeep, saveKeep));
       if (avail < this.P.orbitSell.lot[0]) continue;
       const qty = Math.min(avail, randInt(this.rng, this.P.orbitSell.lot));
       const price = this.priceFor(g, 'sell');
@@ -134,8 +144,9 @@ class Trade {
     if (await m.act('orbit-market', { resource: g, side: 'buy', price, qty, ttl: mk.ttlOptions[1] })) { this.posted('buy', qty, mk.ttlOptions[1]); this.t.bought += qty; this.mem.events.push(`orbit: buy ${qty} ${g} at ${price}`); }
   }
 
-  // The next launch's orbital goods, bought by a colony with money to spare instead of waiting for its own foundry: the
-  // cheapest ask within a quarter over the reference, else a bid at the reference, for what is still missing.
+  // The next launch's orbital goods, bought by a colony with money to spare instead of waiting for its own foundry: any
+  // ask within a quarter over the reference is taken at once (even if a resting bid is open), else a modest resting bid
+  // sits at the reference so escrow and order churn stay small.
   async launchBuy() {
     const m = this.m;
     const mk = this.market();
@@ -144,16 +155,21 @@ class Trade {
     const slots = this.station().storage.slots;
     for (const [g, short] of Object.entries(m.launchMissing())) {
       if (mine.length >= mk.maxOpenOrders - 1) return;
-      const bidding = mine.filter((o) => o.resource === g && o.side === 'buy').reduce((n, o) => n + o.remaining, 0);
-      const want = Math.min(short - bidding, mk.maxQty || short);
-      if (want < 1) continue;
       if (!slots.some((x) => x.resource === g) && !slots.some((x) => !x.resource && x.state === 'open')) continue; // (the orbit step makes room)
       const x = (mk.goods || []).find((y) => y.resource === g);
       if (!x) continue;
       const ask = (x.asks || []).find((a) => !a.mine && a.price <= x.reference * 1.25);
-      const price = ask ? ask.price : money(Math.min(x.band[1], x.reference));
-      const qty = ask ? Math.min(want, ask.qty) : want;
-      if (price * qty > (m.colony.credits - LAUNCH_BUY_CREDITS / 2) * 0.5) continue;
+      const bidding = mine.filter((o) => o.resource === g && o.side === 'buy').reduce((n, o) => n + o.remaining, 0);
+      const maxBid = Math.min(short, 10);
+      let price; let qty;
+      if (ask) {
+        price = ask.price;
+        qty = Math.min(short, ask.qty, mk.maxQty || short);
+      } else if (bidding < maxBid) {
+        price = money(Math.min(x.band[1], x.reference));
+        qty = Math.min(maxBid - bidding, mk.maxQty || maxBid);
+      } else continue;
+      if (qty < 1 || price * qty > (m.colony.credits - LAUNCH_BUY_CREDITS / 2) * 0.5) continue;
       if (await m.act('orbit-market', { resource: g, side: 'buy', price, qty, ttl: mk.ttlOptions[1] })) { this.posted('buy', qty, mk.ttlOptions[1]); this.t.bought += qty; this.mem.events.push(`orbit: buy ${qty} ${g} at ${price} for the launch`); return; }
     }
   }
@@ -227,7 +243,7 @@ class Trade {
     if (!this.station()) return;
     this.fills();
     await this.launchBuy();
-    if (this.P.orbitSell) await this.orbitSell();
+    if (this.P.orbitSell) await this.orbitSell(); else this.mem.selling = [];
     await this.orbitBuy();
   }
 }

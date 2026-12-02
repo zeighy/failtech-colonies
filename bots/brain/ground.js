@@ -94,28 +94,34 @@ class Ground {
     return true;
   }
 
-  // Ship what a place is short of from whichever other place can spare it.
-  async topUp(d, cost) {
+  // Ship what a place is short of from whichever other place can spare it. Returns true if anything was sent or is already
+  // on its way, false if the colony could not supply any of the missing goods.
+  async topUp(d, cost, { optional = false } = {}) {
     const m = this.m;
     const L = this.config.logistics;
+    const fpKeep = new Set(['frames', 'fittings', 'modules', 'tool_steel', 'plastics', 'curios', 'preserves', 'precision_tools', 'luxuries']);
+    let progress = false;
     for (const [r, a] of Object.entries(cost || {})) {
       if (r === 'credits') continue;
-      if (m.shipments().filter((x) => !x.routeId).length >= L.maxInFlight) return; // every truck is on the road
+      if (m.shipments().filter((x) => !x.routeId).length >= L.maxInFlight) return progress; // every truck is on the road
       const have = m.amount(d, r);
       if (have >= a * 1.1 + 2) continue;
-      if (m.shipments().some((s) => s.toDistrict === d.id && s.resource === r)) continue;
+      if (m.shipments().some((s) => s.toDistrict === d.id && s.resource === r)) { progress = true; continue; }
       const short = Math.ceil(a * 1.25 + 5 - have);
       let sent = false;
       for (const from of m.places()) {
         if (from.id === d.id) continue;
-        const keep = m.isOrbitalGood(r) ? 0 : from.type === 'core' ? (r === 'building_materials' ? 40 : r === 'scrap' ? 700 : ['clean_water', 'rations'].includes(r) ? 300 * this.P.safety : 150) : from.type === 'freeport' && this.config.resources[r].trade ? 200 : 15;
+        const keep = m.isOrbitalGood(r) ? 0
+          : from.type === 'core' ? (r === 'building_materials' ? 40 : r === 'scrap' ? 700 : ['clean_water', 'rations'].includes(r) ? 300 * this.P.safety : 150)
+            : from.type === 'freeport' && this.config.resources[r].trade ? (fpKeep.has(r) ? 100 : 20) : 15;
         const spare = Math.floor(m.amount(from, r) - keep);
         const qty = Math.min(short, spare, this.config.logistics.shipmentMax);
-        if (qty >= 1 && await m.act('shipment', { from: from.id, to: d.id, resource: r, qty })) { sent = true; break; }
+        if (qty >= 1 && await m.act('shipment', { from: from.id, to: d.id, resource: r, qty })) { sent = true; progress = true; break; }
       }
-      // nobody could spare it: the supply step makes more (bots/brain/supply.js)
-      if (!sent) (this.mem.costShort = this.mem.costShort || {})[`${d.id}:${r}`] = m.tick;
+      // nobody could spare it: the supply step makes more (bots/brain/supply.js), unless the request is optional
+      if (!sent && !optional) (this.mem.costShort = this.mem.costShort || {})[`${d.id}:${r}`] = m.tick;
     }
+    return progress;
   }
 
   levelCap() { return this.m.v.districtLevelCap; }
@@ -128,10 +134,13 @@ class Ground {
     await m.act('upgrade', d.type === 'core' ? {} : { district: d.id });
   }
 
-  // A careful player stops adding workplaces when crews run thin (and builds homes instead), but not for ever.
+  // A careful player stops adding workplaces when crews run thin (and builds homes instead), but not for ever, and never
+  // holds back essential food, water or power buildings (they are staffed first and are needed before people can grow back).
   shortHanded(type) {
+    const def = this.m.def(type) || {};
+    if (def.essential) return false;
     const staff = this.m.colony.staffing.ratio;
-    const hold = staff < 0.85 && !this.homeless && (this.m.def(type).workers || 0) > 0;
+    const hold = staff < 0.85 && !this.homeless && (def.workers || 0) > 0;
     if (!hold) { this.g.held = 0; return false; }
     if (++this.g.held > 30) { this.g.held = 0; return false; }
     return true;
@@ -247,6 +256,7 @@ class Ground {
     await this.homes(pendingAny);
     if (this.every(10)) await this.households();
     await this.power();
+    await this.emergencyExpress();
     // what a district grows for the colony goes home
     if (this.every(5)) {
       const has = (t, type) => { const d = m.byType(t); return !!d && m.buildings(d).some((b) => b.type === type); };
@@ -263,6 +273,7 @@ class Ground {
     const opts = Object.entries(((this.config.expansion.classes.housing || {}).options) || {});
     if (!opts.length || this.settled()) return;
     const full = v.colony.population >= v.colony.maxPopulation - 2 && v.colony.morale >= this.config.global.populationGrowth.minMorale;
+    const safeToGrow = !(v.doom && v.doom.phase) && ['clean_water', 'rations'].every((r) => v.resources[r].net >= 3 * this.P.safety && v.resources[r].amount >= 300 * this.P.safety);
     let added = false;
     for (const d of m.places()) {
       for (const b of m.buildings(d)) {
@@ -277,7 +288,7 @@ class Ground {
             if (short && await m.act('boost', { ring: b.ring, slot: b.slot, enabled: false, option: k, district: d.id })) this.mem.events.push(`${o.label} off in ${d.type}`);
             continue;
           }
-          if (added || !full || (b.level || 1) < ((o.unlock || {}).level || 1)) continue;
+          if (added || !full || !safeToGrow || (b.level || 1) < ((o.unlock || {}).level || 1)) continue;
           if (!ins.every(([r, q]) => m.amount(d, r) >= q * 200 && m.net(d, r) >= q * 1.1)) continue;
           if (await m.act('boost', { ring: b.ring, slot: b.slot, enabled: true, option: k, district: d.id })) { added = true; this.mem.events.push(`${o.label} on in ${d.type}`); }
         }
@@ -375,8 +386,7 @@ class Ground {
       if (cur) want = Math.max(want, cur.rate);
       if (cur && cur.rate >= want && cur.reserve === keep) continue;
       if (!cur && m.routes().length >= (this.config.logistics.maxRoutes || 40) - (soft ? 6 : 0)) continue; // few, fat routes: raise, don't add
-      if (await m.act('route', { from: da.id, to: db.id, resource: res, rate: want, reserve: keep, ...(target ? { target } : {}) })) continue;
-      // the link is full: raise whichever end is (paid from the Core), and meanwhile run the route at what room there is
+      // check link room before posting so a full link does not generate endless refusals; upgrade when the Core can pay
       let room = want;
       for (const d of [da, db]) {
         if (d.type === 'core') continue;
@@ -384,15 +394,17 @@ class Ground {
         if (!l) continue;
         const free = l.capacity - l.load + (cur ? cur.rate : 0);
         if (free < want && l.next) {
-          if (!await m.act('link', { district: d.id })) {
-            const cost = l.next.upgradeCost || {};
-            await this.topUp(m.core(), Object.fromEntries(Object.entries(cost).filter(([r]) => this.config.resources[r] && this.config.resources[r].trade)));
-          }
+          const cost = l.next.upgradeCost || {};
+          if (m.can(m.core(), cost)) await m.act('link', { district: d.id });
+          else await this.topUp(m.core(), cost);
         }
         const l2 = m.link(m.v.views[d.id]);
-        room = Math.min(room, l2.capacity - l2.load + (cur ? cur.rate : 0));
+        if (l2) room = Math.min(room, l2.capacity - l2.load + (cur ? cur.rate : 0));
       }
-      if (room >= 1 && (!cur || room > cur.rate)) await m.act('route', { from: da.id, to: db.id, resource: res, rate: room, reserve: keep, ...(target ? { target } : {}) });
+      const nextRate = Math.min(want, room);
+      if (nextRate >= 1 && (!cur || nextRate > cur.rate || cur.reserve !== keep)) {
+        await m.act('route', { from: da.id, to: db.id, resource: res, rate: nextRate, reserve: keep, ...(target ? { target } : {}) });
+      }
     }
   }
   linkCaps() { return Object.fromEntries(this.m.places().filter((d) => d.type !== 'core').map((d) => [d.type, (this.m.link(d) || {}).capacity || 0])); }
@@ -480,6 +492,32 @@ class Ground {
     }
   }
 
+  // Emergency food/water buy by express convoy (arrives in 3 ticks) when the regular 40-tick convoy would arrive too late.
+  async emergencyExpress() {
+    const m = this.m;
+    const x = m.v.express;
+    if (!x || x.active || x.readyIn > 0) return;
+    const iv = this.config.global.convoyIntervalTicks || 40;
+    const starving = new Set(m.colony.starving || []);
+    const buy = {};
+    let budget = m.colony.credits - (x.fee || 0);
+    for (const r of ['clean_water', 'rations']) {
+      const res = (m.v.resources || {})[r];
+      if (!res) continue;
+      const urgent = starving.has(r) || (res.net < 0 && res.ticksLeft !== null && res.ticksLeft < iv);
+      if (!urgent) continue;
+      const price = ((x.prices || {})[r] || {}).buy || 0;
+      const lim = (x.limits || {})[r] || 0;
+      if (!price || lim < 1 || budget < price) continue;
+      const want = Math.ceil(Math.max(100, (-res.net || 10) * iv));
+      const qty = Math.min(lim, want, Math.floor(budget / price));
+      if (qty >= 1) { buy[r] = qty; budget -= qty * price; }
+    }
+    if (Object.keys(buy).length && await m.act('express', { buy })) {
+      this.mem.events.push(`express convoy: ${Object.entries(buy).map(([r, q]) => `${q} ${r}`).join(', ')}`);
+    }
+  }
+
   // ---- hazards: a forecast is a list of what the Core should hold when it strikes ----------------------------------
   // The stock it asks for is shipped in from the districts (or bought, by the supply step, when nobody has it), and the
   // Free Port's shield is raised whenever the colony holds the goods for it.
@@ -488,10 +526,24 @@ class Ground {
     const h = m.v.hazard;
     if (!h || h.state !== 'forecast') return;
     if (h.shield && !h.shield.enabled && h.shield.have >= h.shield.need && await m.act('shield', { enabled: true })) { this.mem.events.push(`shield raised against ${h.name}`); return; }
+    if (h.shield && !h.shield.enabled && h.shield.have < h.shield.need) await this.topUp(m.core(), { [h.shield.resource]: h.shield.need }, { optional: true });
     const short = {};
-    if (h.shield && !h.shield.enabled && h.shield.have < h.shield.need) short[h.shield.resource] = h.shield.need; // the shield's goods, from the port
-    for (const r of h.requirements || []) if (r.kind === 'stock' && r.resource && r.have < r.need) short[r.resource] = Math.ceil(r.need * 1.1);
+    let needDefense = false;
+    for (const r of h.requirements || []) {
+      if (r.kind === 'stock' && r.resource && r.have < r.need) short[r.resource] = Math.ceil(r.need * 1.1);
+      if (r.kind === 'defense' && r.have < r.need) needDefense = true;
+    }
     if (Object.keys(short).length) await this.topUp(m.core(), short);
+    // a colony caught under-defended by a raid builds or expands watch posts instead of being looted repeatedly
+    if (needDefense && !this.settled()) {
+      const core = m.core();
+      const pending = m.orders(core).some((o) => (o.kind === 'build' || o.kind === 'replace' || o.kind === 'expand') && o.data && o.data.type === 'watch_post');
+      if (!pending) {
+        const pos = this.roomFor(core, 'watch_post');
+        if (pos && m.can(core, m.def('watch_post').cost)) await this.build(core, 'watch_post', { pos });
+        else this.missing(core, 'watch_post');
+      }
+    }
   }
 
   // ---- one ground turn --------------------------------------------------------------------------------------------

@@ -49,10 +49,12 @@ class Orbit {
     const ship = this.ships().find((x) => x.state === 'docked' && x.integrity >= 60);
     if (!ship) return;
     const keep = { frames: 150, fittings: 100 };
+    const reserve = this.m.launchReserve();
     const cargo = {};
     let room = ship.hold;
     for (const [r, left] of Object.entries(need)) {
-      const q = Math.min(left, room, Math.floor((this.sinv(r) - (keep[r] || 0)) * this.P.projects));
+      const hold = Math.max(keep[r] || 0, reserve[r] || 0);
+      const q = Math.min(left, room, Math.floor((this.sinv(r) - hold) * this.P.projects));
       if (q >= 1) { cargo[r] = q; room -= q; }
     }
     const total = Object.values(cargo).reduce((a, b) => a + b, 0);
@@ -80,8 +82,20 @@ class Orbit {
     for (const g of this.mem.selling || []) if (!squeezed || this.m.isOrbitalGood(g)) k.add(g);
     for (const g of Object.keys(this.projectNeeds())) k.add(g);
     for (const g of Object.keys(this.m.launchReserve())) if (this.sinv(g) >= 1 || this.wantsLaunchBuy()) k.add(g);
+    for (const g of Object.keys(this.o.saving || {})) if (this.sinv(g) >= 1) k.add(g);
     for (const o of (this.m.v.orbital.market || {}).orders || []) k.add(o.resource);
     return k;
+  }
+  // Can a slot be had for `res` without dropping anything in keepSet? (Non-destructive check before deploying a ship.)
+  canMakeRoom(res) {
+    const all = this.slots();
+    if (all.some((s) => s.resource === res)) return true;
+    const waiting = this.o.expected.filter((r) => r !== res && !all.some((s) => s.resource === r)).length;
+    if (all.filter((s) => !s.resource && s.state === 'open').length > waiting) return true;
+    if (!this.m.can(this.sd, this.O.storage.rebuildCost)) return false;
+    if (all.some((s) => s.state === 'jettisoned')) return true;
+    const keep = this.keepSet();
+    return all.some((s) => s.resource && s.state === 'open' && !keep.has(s.resource));
   }
   // Is there (or can there be made) a slot for this resource? Making one jettisons the least useful slot and rebuilds it.
   async room(res) {
@@ -106,7 +120,7 @@ class Orbit {
     const keep = this.keepSet();
     const cap = this.st.storage.cap;
     for (const s of this.slots()) {
-      if (!s.resource || s.state !== 'open' || keep.has(s.resource) || this.isRare(s.resource)) continue;
+      if (!s.resource || s.state !== 'open' || keep.has(s.resource) || (this.isRare(s.resource) && s.amount >= 1)) continue;
       if (s.amount < cap * 0.9 && s.amount >= 1) continue;
       if (this.m.routes().some((r) => r.resource === s.resource && (r.toDistrict === this.st.districtId || r.fromDistrict === this.st.districtId))) continue;
       if (!this.m.can(this.sd, this.O.storage.rebuildCost)) return;
@@ -126,17 +140,29 @@ class Orbit {
     const upRoutes = m.routes().filter((x) => x.toDistrict === ST);
     const up = (r, low, target) => {
       if (m.amount(core, r) < 5) return; // nothing to send
-      if (this.sinv(r) < low || upRoutes.some((x) => x.resource === r && this.sinv(r) < target)) want.push([r, 'up', target]);
+      // sim.applyRoutes floors (target - stock), so a fractional stock above target - 1 can never receive another unit
+      if (this.sinv(r) < low || upRoutes.some((x) => x.resource === r && this.sinv(r) <= target - 1)) want.push([r, 'up', target]);
     };
     const reactorOn = m.buildings(this.sd).some((b) => b.type === 'klein_reactor' && !b.paused);
     up('power_cells', reactorOn ? 150 : 40, (reactorOn ? 400 : 100) + (saving.power_cells || 0));
     for (const t of Object.values(this.o.trips)) if (!t.recalled) for (const r of t.links || []) up(r, 250, 600);
     const run = this.o.run;
-    if (run) { const n = this.needsOf(run.good); if (n.x && !FIXED.includes(n.x) && n.rares.every((r) => this.sinv(r) >= 1 || this.o.expected.includes(r))) up(n.x, 80, 300); }
+    if (run) {
+      const n = this.needsOf(run.good);
+      if (n.x && !FIXED.includes(n.x) && n.rares.every((r) => this.sinv(r) >= 1 || this.o.expected.includes(r))) {
+        if (m.amount(core, n.x) < 5 && this.G && this.G.every(20)) await this.G.topUp(core, { [n.x]: 60 });
+        up(n.x, 80, 300);
+      }
+    }
     up('frames', 80 + (saving.frames || 0), 200 + (saving.frames || 0));
     up('fittings', 50 + (saving.fittings || 0), 120 + (saving.fittings || 0));
     if (saving.modules) up('modules', saving.modules, saving.modules + 20);
-    for (const g of this.mem.selling || []) if (!this.config.resources[g].orbitalOnly) up(g, 20, 120);
+    // keep the station stocked well above the profile's sell floor + lot so sales never deadlock waiting on a link
+    const sellKeep = (this.P.orbitSell && this.P.orbitSell.keep) || 0;
+    const sellLot = (this.P.orbitSell && this.P.orbitSell.lot && this.P.orbitSell.lot[1]) || 10;
+    const sellLow = Math.max(20, sellKeep + sellLot * 2);
+    const sellTarget = Math.max(120, sellLow + 100);
+    for (const g of this.mem.selling || []) if (!this.config.resources[g].orbitalOnly) up(g, sellLow, sellTarget);
     for (const g of Object.keys(this.projectNeeds())) if (!this.config.resources[g].orbitalOnly) up(g, 50, 400);
     // orbital goods an expansion on the ground is waiting for, from what the launch does not need
     const reserve = m.launchReserve();
@@ -252,16 +278,36 @@ class Orbit {
   }
 
   // ---- runs: one orbital good at a time, its rare resources fetched by the ships -----------------------------------------
-  flexSlots() { return this.st.storage.slots.filter((s) => s.state === 'open' || s.state === 'jettisoned').length - FIXED.length - (this.mem.selling || []).filter((g) => !FIXED.includes(g)).length; }
-  // `extra`: slots the trade good on sale would give up for the run (see dispatch)
+  // Slots already spoken for before picking a run (matches keepSet so a run never starts without room for its inputs).
+  lockedSet(squeeze = false) {
+    const k = new Set(FIXED);
+    for (const g of this.mem.selling || []) if (!squeeze || this.m.isOrbitalGood(g)) k.add(g);
+    for (const g of Object.keys(this.projectNeeds())) if (this.sinv(g) >= 1) k.add(g);
+    for (const g of Object.keys(this.m.launchReserve())) if (this.sinv(g) >= 1 || this.wantsLaunchBuy()) k.add(g);
+    for (const g of Object.keys(this.o.saving || {})) if (this.sinv(g) >= 1) k.add(g);
+    for (const o of (this.m.v.orbital.market || {}).orders || []) k.add(o.resource);
+    for (const t of Object.values(this.o.trips)) (t.links || []).forEach((r) => k.add(r));
+    return k;
+  }
+  flexSlots(squeeze = false) {
+    const usable = this.st.storage.slots.filter((s) => s.state === 'open' || s.state === 'jettisoned').length;
+    return usable - this.lockedSet(squeeze).size;
+  }
+  // `extra`: non-zero when trade goods on sale may give up their slots for the run (see dispatch)
   chooseRun(ship, extra = 0) {
+    const squeeze = extra > 0;
+    const locked = this.lockedSet(squeeze);
+    const usable = this.st.storage.slots.filter((s) => s.state === 'open' || s.state === 'jettisoned').length;
+    const avail = usable - locked.size;
+    const avoid = this.o.avoid || {};
     const cands = [];
-    const flex = this.flexSlots() + extra;
     for (const g of Object.keys(this.config.orbitalRecipes)) {
+      if ((avoid[g] || 0) > this.m.tick) continue;
       const need = this.needsOf(g);
-      const base = need.rares.length + 1 + (need.x && !FIXED.includes(need.x) ? 1 : 0);
-      if (base > flex) continue;
-      const allowLinks = Math.min(this.O.dropships.maxLinks, flex - base);
+      const req = new Set([...need.rares, g, ...(need.x ? [need.x] : [])]);
+      const extraSlots = [...req].filter((r) => !locked.has(r)).length;
+      if (extraSlots > avail) continue;
+      const allowLinks = Math.min(this.O.dropships.maxLinks, avail - extraSlots);
       const plans = need.rares.map((r) => (this.sinv(r) >= 100 ? { plan: { rate: 9 } } : this.tripFor(r, ship, allowLinks)));
       if (plans.some((p) => !p)) continue;
       cands.push({ good: g, allowLinks, score: Math.min(...plans.map((p) => p.plan.rate)) });
@@ -272,7 +318,8 @@ class Orbit {
     const wanted = this.projectNeeds({ planning: true });
     const launch = this.m.launchMissing();
     const down = this.mem.orbitDown || {};
-    const worth = (c) => c.score * ref(c.good) * (wanted[c.good] ? 3 : 1) * (launch[c.good] ? 6 : 1) * (down[c.good] ? 2 : 1);
+    const wantStorage3 = this.st.storage.level === 2 && !this.o.bought.includes('storage3') && this.m.colony.credits >= 600000 && this.sinv('still_frames') < 30;
+    const worth = (c) => c.score * ref(c.good) * (wanted[c.good] ? 3 : 1) * (launch[c.good] ? 6 : 1) * (down[c.good] ? 2 : 1) * (wantStorage3 && c.good === 'still_frames' ? 2 : 1);
     cands.sort((a, b) => worth(b) - worth(a));
     return cands[0] || null;
   }
@@ -303,11 +350,18 @@ class Orbit {
       for (const r of need.rares) if (this.sinv(r) >= this.targetFor(run.good, r, ship) * 0.8) run.fetch[r] = 'home';
       const rare = need.rares.find((x) => !run.fetch[x]);
       if (!rare) continue;
-      const pick = this.tripFor(rare, ship, run.allowLinks);
+      // never deploy into a full station where the cargo would be lost on return
+      if (!this.canMakeRoom(rare)) {
+        if (!Object.values(run.fetch).includes('out')) { this.o.run = null; this.mem.events.push(`aborted ${run.good}: no slot for ${rare}`); }
+        continue;
+      }
+      let pick = this.tripFor(rare, ship, run.allowLinks);
+      if (pick && pick.plan.links.length) {
+        let blocked = false;
+        for (const r of pick.plan.links) if (!await this.room(r)) blocked = true;
+        if (blocked) pick = this.tripFor(rare, ship, 0);
+      }
       if (!pick) { if (m.tick - run.startedAt > 2000 && !Object.values(run.fetch).includes('out')) this.o.run = null; continue; }
-      let blocked = false;
-      for (const r of pick.plan.links) if (!await this.room(r)) blocked = true;
-      if (blocked) continue;
       if (!await m.act('ship-deploy', { ship: ship.id, territory: pick.t.id, preload: {} })) continue;
       run.fetch[rare] = 'out';
       this.o.trips[ship.id] = { rare, good: run.good, plan: pick.plan, links: pick.plan.links, want: Math.min(this.targetFor(run.good, rare, ship), Math.floor(pick.usable * pick.plan.rate)), deployAt: m.tick, closesAt: m.tick + pick.t.ticksLeft };
@@ -386,35 +440,52 @@ class Orbit {
     const rares = need.rares.every((r) => this.sinv(r) >= need.per[r] * batch);
     const enough = rares && (!need.x || this.sinv(need.x) >= need.per[need.x] * batch);
     const allHome = need.rares.every((r) => run.fetch[r] === 'home');
+    if (allHome && !run.progressAt) run.progressAt = m.tick;
     if (!run.running && allHome && enough) {
-      if (!await this.room(need.good)) return;
-      if (f.recipe !== need.good && !await m.act('recipe', { ring: f.ring, slot: f.slot, recipe: need.good, district: this.sd.id })) return;
-      run.running = m.tick;
-      await this.power(true);
-      if (!this.o.expected.includes(need.good)) this.o.expected.push(need.good);
-      this.mem.events.push(`foundry starts ${need.good}`);
+      if (await this.room(need.good)) {
+        if (f.recipe !== need.good && !await m.act('recipe', { ring: f.ring, slot: f.slot, recipe: need.good, district: this.sd.id })) return;
+        run.running = m.tick;
+        run.progressAt = m.tick;
+        await this.power(true);
+        if (!this.o.expected.includes(need.good)) this.o.expected.push(need.good);
+        this.mem.events.push(`foundry starts ${need.good}`);
+      }
     }
     if (run.running && !rares) { // the rares are spent: the run is over
       this.mem.events.push(`foundry run of ${run.good} done`);
       run.done = true; this.o.run = null;
       this.o.expected = this.o.expected.filter((r) => r !== need.good);
       await this.power(false);
-    } else if (run.running && !enough) await this.power(false);
-    else if (run.running) await this.power(true);
+    } else if (run.running && enough) {
+      run.progressAt = m.tick;
+      await this.power(true);
+    } else {
+      if (run.running) await this.power(false);
+      // a run whose ground input or output slot never arrives does not freeze the foundry (and upgrades) for days
+      if ((allHome || run.running) && m.tick - (run.progressAt || run.startedAt || m.tick) > 1200) {
+        this.mem.events.push(`aborted stalled foundry run of ${run.good}`);
+        (this.o.avoid = this.o.avoid || {})[run.good] = m.tick + 2400;
+        this.o.run = null;
+        this.o.expected = this.o.expected.filter((r) => r !== need.good);
+        await this.power(false);
+      }
+    }
   }
 
-  // ---- upgrades: storage first (more slots), then a better ship, more links, a second ship -----------------------------
+  // ---- upgrades: storage first (more slots), then a better ship, more links, a second ship, then storage level 3 -------
   async upgrades() {
     const m = this.m;
     this.o.saving = {};
     if (this.o.run && this.o.run.running) return;
-    const plan = this.foundryMode() ? ['storage', 'ship', 'links', 'ship2'] : ['storage'];
+    const plan = this.foundryMode() ? ['storage', 'ship', 'links', 'ship2', 'storage3'] : ['storage'];
     const st = this.st;
     const next = plan.find((k) => !this.o.bought.includes(k));
     if (!next) return;
     const ship = this.ships().find((x) => x.state === 'docked' && x.level === 1);
-    const cost = next === 'storage' ? (this.O.storage.levels[st.storage.level + 1] || {}).cost : next === 'links' ? (this.O.links.levels[st.links.level + 1] || {}).cost
-      : next === 'ship' ? (ship ? (this.O.dropships.levels[2] || {}).cost : null) : (this.ships().length < this.O.dropships.max ? this.O.dropships.buildCost : null);
+    const cost = next === 'storage' ? (this.O.storage.levels[st.storage.level + 1] || {}).cost
+      : next === 'storage3' ? (st.storage.level < 3 ? (this.O.storage.levels[3] || {}).cost : null)
+        : next === 'links' ? (this.O.links.levels[st.links.level + 1] || {}).cost
+          : next === 'ship' ? (ship ? (this.O.dropships.levels[2] || {}).cost : null) : (this.ships().length < this.O.dropships.max ? this.O.dropships.buildCost : null);
     if (!cost) { if (next !== 'ship' || !this.ships().some((x) => x.level === 1)) this.o.bought.push(next); return; }
     // credits are spent only with a good cushion left: the ground comes first. Storage is the exception: without its
     // extra slots a foundry run may not fit at all, so it takes a much smaller cushion.
@@ -422,7 +493,7 @@ class Orbit {
     if (m.colony.credits < cushion) return;
     for (const [r, q] of Object.entries(cost)) if (r !== 'credits') this.o.saving[r] = q;
     if (Object.entries(cost).some(([r, q]) => r !== 'credits' && this.sinv(r) < q)) return;
-    const route = next === 'storage' ? 'orbit-storage' : next === 'links' ? 'orbit-links' : next === 'ship2' ? 'ship-build' : 'ship-upgrade';
+    const route = next === 'storage' || next === 'storage3' ? 'orbit-storage' : next === 'links' ? 'orbit-links' : next === 'ship2' ? 'ship-build' : 'ship-upgrade';
     if (await m.act(route, next === 'ship' ? { ship: ship.id } : {})) { this.o.bought.push(next); this.mem.events.push(`bought ${next}`); }
   }
 
@@ -435,7 +506,7 @@ class Orbit {
     if (this.wantsLaunchBuy()) for (const r of Object.keys(this.m.launchMissing())) await this.room(r);
     await this.stationBuild();
     await this.expeditions();
-    if (this.foundryMode()) await this.dispatch();
+    if (this.foundryMode()) await this.dispatch(); else this.o.run = null;
     await this.contribute();
     await this.upgrades();
     await this.links();

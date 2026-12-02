@@ -147,13 +147,15 @@ function router() {
   });
   // What the admin panel wants of the runner (pause, overrides). The runner asks every loop.
   r.get('/control', (req, res) => res.json({ ok: true, control: control() }));
-  // The runner's report: its status and the telemetry written since its last report. The answer carries the control.
+  // The runner's report: its status and the telemetry written since its last report. The answer carries the control and
+  // each bot's current profile so changes from the admin panel take effect on the next loop instead of waiting for poll().
   r.post('/heartbeat', (req, res) => {
     const b = plainBody(req.body);
     const st = b.status && typeof b.status === 'object' && !Array.isArray(b.status) ? b.status : {};
     runner = { at: Date.now(), ip: req.ip, status: st };
     const n = Array.isArray(b.telemetry) ? storeTelemetry(b.telemetry.slice(0, 2000)) : 0;
-    res.json({ ok: true, stored: n, control: control() });
+    const profs = Object.fromEntries(db.prepare('SELECT id, bot_profile AS profile FROM users WHERE bot_profile IS NOT NULL').all().map((u) => [u.id, u.profile]));
+    res.json({ ok: true, stored: n, control: control(), profiles: profs });
   });
   r.get('/config', (req, res) => res.type('json').send(cfgJson || (cfgJson = JSON.stringify(config))));
 

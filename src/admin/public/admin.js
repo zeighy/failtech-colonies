@@ -392,7 +392,7 @@
         '<div class="card"><h2>Runner settings</h2>' + (r && r.settings ? '<div class="kv">' + Object.keys(r.settings).map(function (k) { return '<div>' + esc(k) + '</div><div>' + esc(JSON.stringify(r.settings[k])) + '</div>'; }).join('') + '<div>pid</div><div>' + esc(r.pid) + '</div><div>last poll</div><div>' + ago(r.lastPoll) + '</div></div>' : '<p class="dim">No report yet.</p>') + '</div></div>' +
         '<div class="card"><h2>Bots</h2>' + table([
           { h: 'Bot', v: function (x) { return '<a href="#/users/' + x.userId + '">' + esc(x.username) + '</a>'; } },
-          { h: 'Profile', v: function (x) { return can() ? '<select data-change="bprofile" data-id="' + x.userId + '">' + b.profiles.map(function (p) { return '<option value="' + p.id + '"' + (p.id === x.profile ? ' selected' : '') + '>' + esc(p.name) + '</option>'; }).join('') + '</select>' : esc(x.profile); } },
+          { h: 'Profile', v: function (x) { var mismatch = x.runnerProfile && x.runnerProfile !== x.profile ? ' ' + pill('runner: ' + x.runnerProfile, 'warn') : ''; return (can() ? '<select data-change="bprofile" data-id="' + x.userId + '">' + b.profiles.map(function (p) { return '<option value="' + p.id + '"' + (p.id === x.profile ? ' selected' : '') + '>' + esc(p.name) + '</option>'; }).join('') + '</select>' : esc(x.profile)) + mismatch; } },
           { h: 'Colony', v: function (x) { return x.colonyId ? '#' + x.colonyId + ' · hub ' + x.hub + ' · pop ' + x.population + ' · ' + num(x.credits) + ' cr' + (x.station ? ' · ' + esc(x.station) : '') + (x.shutdown ? ' ' + pill('shut down', 'bad') : '') : '<span class="faint">none</span>'; } },
           { h: 'Last turn', v: function (x) { return x.last ? ago(x.last.at) + (x.last.saving ? ' · saving ' + esc(x.last.saving) : '') : '—'; } },
           { h: 'Errors', num: 1, v: function (x) { return x.errors === null ? '—' : x.errors; } },
@@ -417,7 +417,7 @@
     });
   };
   FORM.boverride = function (d) { return post('/bots/overrides', { limit: d.limit === '' ? null : Number(d.limit), claim: d.claim || null, profiles: d.profiles && d.profiles.length ? d.profiles : null }).then(function () { toast('Saved; the runner applies it on its next loop.'); reload(); }); };
-  ACT.bprofile = function (el) { return post('/bots/' + el.dataset.id + '/profile', { profile: el.value }).then(function () { toast('Profile changed.'); }); };
+  ACT.bprofile = function (el) { return post('/bots/' + el.dataset.id + '/profile', { profile: el.value }).then(function () { toast('Profile changed; the runner applies it on its next loop.'); reload(); }); };
   ACT.brelease = function (el) {
     var keep = confirm('Keep the colony away from the bots after it is released? (OK: keep away; Cancel: another bot may claim it)');
     if (!confirm('Release this bot\'s colony? It parks under a generated account.')) return;
