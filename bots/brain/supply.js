@@ -152,11 +152,13 @@ class Supply {
     const b = opts[0];
     if (!b) return false;
     if (G.shortHanded(type)) return false;
-    // while the launch stock is building up, the launch goods are not spent on expansions
-    if (!forShortage && this.mem.launchSaving && Object.keys(b.xnext.cost).some((r) => (this.mem.launchShort || {})[r])) return false;
+    // while the launch stock is building up (or a cycle is loaded and drawing it), launch goods are not spent on expansions
+    const loaded = !!(m.v.orbital && m.v.orbital.launch && m.v.orbital.launch.loaded);
+    if (!forShortage && ((this.mem.launchSaving && Object.keys(b.xnext.cost).some((r) => (this.mem.launchShort || {})[r]))
+      || (loaded && Object.keys(b.xnext.cost).some((r) => ['frames', 'fittings', 'modules'].includes(r))))) return false;
     const miss = m.orbitalMissing(d, b.xnext.cost);
     if (Object.keys(miss).length) { G.askDown(miss); return false; }
-    if (!m.can(d, b.xnext.cost)) { await G.topUp(d, b.xnext.cost); return true; }
+    if (!m.can(d, b.xnext.cost)) return await G.topUp(d, b.xnext.cost);
     if (await m.act('expand', { ring: b.ring, slot: b.slot, district: d.id })) { this.mem.events.push(`expanded ${type} in ${d.type} to level ${b.xnext.level}`); return true; }
     return false;
   }

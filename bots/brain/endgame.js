@@ -23,9 +23,9 @@ function fpPlan(P) {
   ];
 }
 
-// What the Free Port is sent, as shares of its link (36 a tick of it is kept for the launch goods going out)
+// What the Free Port is sent, as shares of its link (52 a tick of it is kept for launch goods + trade goods going out)
 const fpLevel = (L, n) => (L.freeport || 0) >= n;
-const fpShare = (w) => (L, K) => Math.max(1, Math.floor(w * Math.min(1, ((K.freeport || 0) - 36) / 186) * (fpLevel(L, 5) ? 1 : fpLevel(L, 4) ? 0.7 : 0.3)));
+const fpShare = (w) => (L, K) => Math.max(1, Math.floor(w * Math.min(1, ((K.freeport || 0) - 52) / 186) * (fpLevel(L, 5) ? 1 : fpLevel(L, 4) ? 0.7 : 0.3)));
 const LATE_ROUTES = [
   ['pits', 'freeport', 'ingots', fpShare(70), 40, (L) => fpLevel(L, 3)],
   ['stacks', 'freeport', 'polymers', fpShare(55), 40, (L) => fpLevel(L, 3)],
@@ -224,8 +224,10 @@ class Endgame {
       await G.routes(LATE_ROUTES);
       fp = m.byType('freeport');
       const l = m.link(fp);
-      if (fp.level >= 5 && l && l.capacity < 222 && l.next && G.every(20)) {
-        if (!await m.act('link', { district: fp.id })) await G.topUp(m.core(), Object.fromEntries(Object.entries(l.next.upgradeCost || {}).filter(([r]) => m.config.resources[r].trade)));
+      if (fp.level >= 5 && l && l.capacity < 240 && l.next && G.every(20)) {
+        const cost = l.next.upgradeCost || {};
+        if (m.can(m.core(), cost)) await m.act('link', { district: fp.id });
+        else await G.topUp(m.core(), cost);
       }
     }
     await this.missions(m.byType('freeport'));
@@ -234,6 +236,9 @@ class Endgame {
       await this.cycle();
       const L = m.v.orbital.launch;
       if (L.ready && L.ready !== 'station' && await m.act('launch', {})) this.mem.events.push(`launched ${L.ready}`);
+    } else if (m.v.orbital.station && this.P.settle) {
+      this.mem.launchSaving = false;
+      delete this.mem.launchShort;
     }
   }
 }

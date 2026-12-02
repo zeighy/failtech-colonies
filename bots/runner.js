@@ -134,6 +134,23 @@ class Runner {
     } catch (e) { this.say('error', `could not save ${this.s.stateFile}: ${e.message}`); }
   }
 
+  // Apply a profile change from the admin panel (called from both sync() and heartbeat() so changes take effect right away).
+  setProfile(known, next) {
+    if (!known || !next || next === known.profile || !profiles.get(next)) return false;
+    this.say('info', `${known.username} now plays ${next} (was ${known.profile})`);
+    this.log('profile', known, { from: known.profile, to: next });
+    known.profile = next;
+    // drop stale profile-specific plans so the new profile (e.g. moneypit) does not keep old selling/foundry/launch locks
+    const P = profiles.get(next);
+    if (known.mem) {
+      if (!P.orbitSell) known.mem.selling = [];
+      if (P.settle) { known.mem.launchSaving = false; delete known.mem.launchShort; }
+      const foundryMode = (!!P.orbitSell && ['orbital', 'any'].includes(P.orbitSell.goods)) || (P.projects || 0) >= 0.5;
+      if (!foundryMode && known.mem.orbit) known.mem.orbit.run = null;
+    }
+    return true;
+  }
+
   // ---- the bots the server says we run --------------------------------------------------------------------------
   async sync() {
     const list = await this.client.colonies();
@@ -142,11 +159,7 @@ class Runner {
       seen.add(row.userId);
       if (!row.colonyId) { await this.client.release(row.userId); continue; } // an account with nothing left to run
       const known = this.bots.get(row.userId);
-      if (known && row.profile && row.profile !== known.profile && profiles.get(row.profile)) { // changed from the admin panel
-        this.say('info', `${known.username} now plays ${row.profile} (was ${known.profile})`);
-        this.log('profile', known, { from: known.profile, to: row.profile });
-        known.profile = row.profile;
-      }
+      if (known) this.setProfile(known, row.profile);
       if (!this.bots.has(row.userId)) {
         const prev = this.saved[row.userId] || {};
         this.bots.set(row.userId, { userId: row.userId, username: row.username, profile: profiles.get(row.profile) ? row.profile : this.s.profiles[0], colonyId: row.colonyId, mem: prev.mem || { seed: row.userId }, claimedAt: prev.claimedAt || Date.now(), errors: 0, last: null });
@@ -274,8 +287,12 @@ class Runner {
     try {
       const r = await this.client.heartbeat(status, batch);
       if (r && r.control) this.applyControl(r.control);
+      let profileChanged = false;
+      if (r && r.profiles && typeof r.profiles === 'object') {
+        for (const [id, p] of Object.entries(r.profiles)) if (this.setProfile(this.bots.get(Number(id)), p)) profileChanged = true;
+      }
       // the panel changed something: report back at once, so it shows what the runner now does
-      if (again && JSON.stringify(this.control) !== before) await this.heartbeat(false);
+      if (again && (JSON.stringify(this.control) !== before || profileChanged)) await this.heartbeat(false);
     } catch (e) {
       this.outbox.unshift(...batch); // sent next time
       if (this.outbox.length > 5000) this.outbox.splice(0, this.outbox.length - 5000);

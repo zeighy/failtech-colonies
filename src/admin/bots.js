@@ -21,7 +21,7 @@ module.exports = (r, h) => {
     const reported = new Map(((st && st.bots) || []).map((b) => [b.user, b]));
     const bots = db.prepare(`SELECT u.id AS userId, u.username, u.bot_profile AS profile, c.id AS colonyId, c.hub_level AS hub, c.population, c.credits, c.status, c.shutdown_tick, c.parked_at, s.name AS station
       FROM users u LEFT JOIN colonies c ON c.user_id = u.id LEFT JOIN stations s ON s.colony_id = c.id WHERE u.bot_profile IS NOT NULL ORDER BY u.id`).all()
-      .map((b) => { const rep = reported.get(b.username); return { ...b, shutdown: b.shutdown_tick !== null, last: rep ? rep.last : null, errors: rep ? rep.errors : null, claimedAt: rep ? rep.claimedAt : null, trade: rep ? rep.trade : null }; });
+      .map((b) => { const rep = reported.get(b.username); return { ...b, runnerProfile: rep ? rep.profile : null, shutdown: b.shutdown_tick !== null, last: rep ? rep.last : null, errors: rep ? rep.errors : null, claimedAt: rep ? rep.claimedAt : null, trade: rep ? rep.trade : null }; });
     const settings = st && st.settings ? st.settings : {};
     const days = settings.parkedDays === undefined ? 7 : settings.parkedDays;
     const since = days > 0 ? Date.now() - days * DAY : 0;
@@ -115,7 +115,7 @@ module.exports = (r, h) => {
       byEv[row.ev] = (byEv[row.ev] || 0) + 1;
       let d = {};
       try { d = JSON.parse(row.data); } catch (e) { d = {}; }
-      if (row.bot) { const p = perBot[row.bot] || (perBot[row.bot] = { bot: row.bot, profile: row.profile, colony: row.colony, entries: 0, issues: 0, errors: 0, milestones: [], gaveUp: null }); p.entries++; if (row.ev === 'issue') p.issues++; if (row.ev === 'error') p.errors++; if (row.ev === 'milestone') p.milestones.push(d.what); if (row.ev === 'give_up') p.gaveUp = d.reason || d.detail || 'gave up'; }
+      if (row.bot) { const p = perBot[row.bot] || (perBot[row.bot] = { bot: row.bot, profile: row.profile, colony: row.colony, entries: 0, issues: 0, errors: 0, milestones: [], gaveUp: null }); if (row.profile) p.profile = row.profile; p.entries++; if (row.ev === 'issue') p.issues++; if (row.ev === 'error') p.errors++; if (row.ev === 'milestone') p.milestones.push(d.what); if (row.ev === 'give_up') p.gaveUp = d.reason || d.detail || 'gave up'; }
       if (row.ev === 'issue' && d.code) issues[d.code] = (issues[d.code] || 0) + 1;
       if (row.ev === 'give_up') { const k = d.reason || 'unknown'; giveUps[k] = (giveUps[k] || 0) + 1; }
       if (row.ev === 'issue' && d.code === 'repeated_refusal' && d.detail) { const k = String(d.detail).replace(/\d+/g, '#').slice(0, 120); refusals[k] = (refusals[k] || 0) + 1; }
