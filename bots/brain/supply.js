@@ -9,6 +9,8 @@ const sim = require('../../src/sim');
 const { REMOTE, FEED } = require('./ground');
 
 const VITAL = new Set(['clean_water', 'rations', 'meals', 'unpurified_water', 'energy']);
+// Meals are optional morale food, not survival: kitchens should pause when meals hit cap or rations are depleting.
+const CAP_VITAL = new Set(['clean_water', 'rations', 'unpurified_water', 'energy']);
 const NEVER = new Set(['beacon_array', 'orbital_staging', 'orbital_catapult', 'orbital_command']);
 // where an input is made, beyond the ground plan's REMOTE map
 const MAKES = { ...REMOTE, biomass: ['greenbelt', 'bio_dome'], crude: ['stacks', 'crude_pump'], ore: ['pits', 'ore_drill'], raw_synthetics: ['stacks', 'polymer_plant'], scrap: [null, 'scrap_extractor'] };
@@ -33,22 +35,28 @@ class Supply {
   async capPause() {
     const m = this.m;
     this.short = new Set(this.shortages().filter((x) => !x.cost).map((x) => x.r));
+    const coreCap = m.cap(m.core()) || 20000;
+    const rat = (m.v.resources || {}).rations;
+    const doomRations = !!(m.v.doom && m.v.doom.resources && m.v.doom.resources.includes('rations'));
+    const rationsShort = doomRations || (!!rat && rat.net < 0 && rat.amount < coreCap * 0.5);
+    const rationsSafe = !doomRations && (!rat || rat.net >= 6 || rat.amount >= coreCap * 0.6);
     for (const d of m.places()) {
       const cap = m.cap(d);
       for (const b of m.buildings(d)) {
         const def = m.def(b.type);
         if (!def || NEVER.has(b.type) || def.housing || def.type === 'generator') continue;
         const outs = Object.keys(this.outputsOf(b)).filter((r) => r !== 'energy');
-        if (!outs.length || outs.some((r) => VITAL.has(r))) continue;
+        if (!outs.length || outs.some((r) => CAP_VITAL.has(r))) continue;
         const mine = this.s.paused.includes(b.id);
+        const isMeals = outs.includes('meals');
         // plenty everywhere, and it eats something another line is short of (Pits turning every ingot into alloys while the
         // Free Port's tool steel waits for ingots)
         const total = (r) => m.places().reduce((n, x) => n + m.amount(x, r), 0);
         const ins = Object.keys(this.inputsOf(b)).filter((r) => r !== 'energy');
         const glut = outs.every((r) => total(r) >= cap * 1.5) && ins.some((r) => this.short.has(r));
-        if (!b.paused && (glut || outs.every((r) => m.amount(d, r) >= cap * 0.95))) {
+        if (!b.paused && (glut || outs.every((r) => m.amount(d, r) >= cap * 0.95) || (isMeals && rationsShort))) {
           if (await m.act('toggle', { ring: b.ring, slot: b.slot, paused: true, district: d.id })) this.s.paused.push(b.id);
-        } else if (b.paused && mine && outs.some((r) => m.amount(d, r) < cap * 0.8) && !glut) {
+        } else if (b.paused && mine && outs.some((r) => m.amount(d, r) < cap * 0.8) && !glut && (!isMeals || rationsSafe)) {
           if (await m.act('toggle', { ring: b.ring, slot: b.slot, paused: false, district: d.id })) this.s.paused = this.s.paused.filter((x) => x !== b.id);
         }
       }
@@ -109,15 +117,15 @@ class Supply {
       }
       // nobody has any to spare: buy a lot to keep things moving, and see to the supply as well
       await this.buy(here, r, r === 'frames' || r === 'fittings' || r === 'modules' ? 40 : 200);
-      if (G.settled()) continue; // (a settled colony keeps its lines fed, but builds no more)
+      if (G.settled() && prio < 100) continue; // (a settled colony keeps vital food/water/power lines fed, but grows no more)
       // another line where it is made
       // a trade good is made by another workshop at the Free Port
-      const mk = this.config.resources[r].trade ? ['freeport', 'trade_workshop', r] : MAKES[r];
+      const mk = this.config.resources[r] && this.config.resources[r].trade ? ['freeport', 'trade_workshop', r] : MAKES[r];
       if (!mk) continue;
       const home = mk[0] ? m.byType(mk[0]) : here;
       const type = mk[1];
       if (!home || !m.buildable(type, home.type)) continue;
-      if (await this.expand(home, type, { forShortage: true })) { if (home.id !== here.id && !cost) await G.routes([[home.type, here.type, r, 8, 100]], { soft: true, target: 600 }); continue; }
+      if (await this.expand(home, type, { forShortage: true, urgent: prio >= 100 })) { if (home.id !== here.id && !cost) await G.routes([[home.type, here.type, r, 8, 100]], { soft: true, target: 600 }); continue; }
       const ek = `${home.id}:${type}`;
       if ((this.s.extras[ek] || 0) >= 8 || m.orders(home).some((o) => o.data && o.data.type === type)) continue;
       if (G.shortHanded(type)) continue;
@@ -142,11 +150,11 @@ class Supply {
   // having the rest (mostly the Free Port's trade goods) shipped over. True when an expansion was ordered or paid towards.
   // Past level 5 an expansion also takes orbital goods: when nobody on the ground holds them, the station is asked to send
   // them down and this is false, so whatever wanted the building looks elsewhere (another plot, a reorganised one).
-  async expand(d, type, { forShortage = false } = {}) {
+  async expand(d, type, { forShortage = false, urgent = false } = {}) {
     const m = this.m;
     const G = this.G;
     if (!m.byType('freeport')) return false; // expansions are paid in trade goods
-    if (G.settled()) return false; // a settled colony stays the size it is
+    if (G.settled() && !urgent) return false; // a settled colony stays the size it is except for survival/defense emergencies
     if (m.orders(d).some((o) => o.kind === 'expand') || m.waiting(d).length > 1) return false;
     const opts = m.buildings(d).filter((b) => b.type === type && b.xnext && !b.paused).sort((a, b) => a.level - b.level);
     const b = opts[0];
@@ -154,7 +162,7 @@ class Supply {
     if (G.shortHanded(type)) return false;
     // while the launch stock is building up (or a cycle is loaded and drawing it), launch goods are not spent on expansions
     const loaded = !!(m.v.orbital && m.v.orbital.launch && m.v.orbital.launch.loaded);
-    if (!forShortage && ((this.mem.launchSaving && Object.keys(b.xnext.cost).some((r) => (this.mem.launchShort || {})[r]))
+    if (!forShortage && !urgent && ((this.mem.launchSaving && Object.keys(b.xnext.cost).some((r) => (this.mem.launchShort || {})[r]))
       || (loaded && Object.keys(b.xnext.cost).some((r) => ['frames', 'fittings', 'modules'].includes(r))))) return false;
     const miss = m.orbitalMissing(d, b.xnext.cost);
     if (Object.keys(miss).length) { G.askDown(miss); return false; }
@@ -185,15 +193,40 @@ class Supply {
     return false;
   }
 
+  // Priority of a wanted building: urgent survival (food/water/power) > raid defense > routine plan.
+  wantedPriority(d, type) {
+    const m = this.m;
+    const def = m.def(type);
+    if (!def) return 0;
+    if (def.type === 'generator' && d.energy && d.energy.satisfaction < 0.97) return 2;
+    if (def.essential) {
+      const foodLow = !!(m.v.doom && m.v.doom.phase) || ['clean_water', 'rations'].some((r) => m.v.resources && m.v.resources[r] && (m.v.resources[r].net < 3 * this.P.safety || m.v.resources[r].amount < 300 * this.P.safety));
+      if (foodLow) return 2;
+    }
+    if (type === 'watch_post') {
+      const defNeed = this.G.raidDefenseNeed ? this.G.raidDefenseNeed() : 0;
+      const raidLow = (m.v.colony.defense !== undefined && defNeed > 0 && m.v.colony.defense < defNeed)
+        || !!(m.v.hazard && m.v.hazard.state === 'forecast' && (m.v.hazard.requirements || []).some((r) => r.kind === 'defense' && r.have < r.need));
+      if (raidLow) return 1;
+    }
+    return 0;
+  }
+
   // What the plan or survival asked for and found no plot for: an existing one of the kind is expanded instead.
+  // Urgent survival and defense requests come first so they are never starved behind routine plan buildings.
   async wanted() {
     const m = this.m;
-    for (const [k, at] of Object.entries(this.mem.wanted || {})) {
-      if (m.tick - at > 40) continue;
-      const [did, type] = k.split(':');
-      const d = m.v.views[did];
+    const entries = Object.entries(this.mem.wanted || {})
+      .filter(([, at]) => m.tick - at <= 40)
+      .map(([k, at]) => {
+        const [did, type] = k.split(':');
+        const d = m.v.views[did];
+        return { k, at, d, type, prio: d ? this.wantedPriority(d, type) : 0 };
+      })
+      .sort((a, b) => b.prio - a.prio);
+    for (const { k, d, type, prio } of entries) {
       if (!d || !m.def(type) || !m.def(type).expand) continue;
-      if (await this.expand(d, type)) { delete this.mem.wanted[k]; return; }
+      if (await this.expand(d, type, { urgent: prio > 0 })) { delete this.mem.wanted[k]; return; }
     }
   }
 

@@ -113,7 +113,7 @@ class Ground {
         if (from.id === d.id) continue;
         const keep = m.isOrbitalGood(r) ? 0
           : from.type === 'core' ? (r === 'building_materials' ? 40 : r === 'scrap' ? 700 : ['clean_water', 'rations'].includes(r) ? 300 * this.P.safety : 150)
-            : from.type === 'freeport' && this.config.resources[r].trade ? (fpKeep.has(r) ? 100 : 20) : 15;
+            : from.type === 'freeport' && this.config.resources[r] && this.config.resources[r].trade ? (fpKeep.has(r) ? 100 : 20) : 15;
         const spare = Math.floor(m.amount(from, r) - keep);
         const qty = Math.min(short, spare, this.config.logistics.shipmentMax);
         if (qty >= 1 && await m.act('shipment', { from: from.id, to: d.id, resource: r, qty })) { sent = true; progress = true; break; }
@@ -256,6 +256,7 @@ class Ground {
     await this.homes(pendingAny);
     if (this.every(10)) await this.households();
     await this.power();
+    await this.revertStarvedAlts();
     await this.emergencyExpress();
     // what a district grows for the colony goes home
     if (this.every(5)) {
@@ -355,15 +356,18 @@ class Ground {
       if (!e || e.satisfaction >= 0.97) continue;
       if (m.orders(d).some((o) => (o.kind === 'build' || o.kind === 'replace') && m.def(o.data.type).type === 'generator')) continue;
       const order = d.type === 'freeport' || d.type === 'stacks' ? ['fuel_generator', 'scrap_generator', 'solar_array'] : ['scrap_generator', 'fuel_generator', 'solar_array'];
+      const fueled = (g) => (g !== 'fuel_generator' || m.amount(d, 'fuel') >= 100)
+        && (g !== 'scrap_generator' || d.type === 'core' || m.amount(d, 'scrap') >= 600);
       const choice = order.find((g) => {
         const def = m.def(g);
-        if (!sim.buildableIn(def, d.type) || !m.can(d, def.cost)) return false;
-        if (g === 'fuel_generator' && m.amount(d, 'fuel') < 100) return false;
-        if (g === 'scrap_generator' && d.type !== 'core' && m.amount(d, 'scrap') < 600) return false;
+        if (!sim.buildableIn(def, d.type) || !m.can(d, def.cost) || !fueled(g)) return false;
         return !!this.roomFor(d, g);
       });
       if (choice) await this.build(d, choice, { urgent: true });
-      else this.missing(d, 'solar_array');
+      else {
+        const expandGen = order.find((g) => fueled(g) && m.buildings(d).some((b) => b.type === g && !b.paused && this.expandable(d, b)));
+        this.missing(d, expandGen || 'solar_array');
+      }
     }
   }
 
@@ -409,6 +413,24 @@ class Ground {
   }
   linkCaps() { return Object.fromEntries(this.m.places().filter((d) => d.type !== 'core').map((d) => [d.type, (this.m.link(d) || {}).capacity || 0])); }
 
+  // If a vital food/water line switched to an alternative recipe is starved of an alt-only input (e.g. biomass),
+  // drop back to its base recipe immediately instead of letting rations or water collapse.
+  async revertStarvedAlts() {
+    const m = this.m;
+    for (const d of m.places()) {
+      for (const b of m.buildings(d)) {
+        if (!b.recipe || b.paused || b.resetting || b.eff === undefined || b.eff >= 0.5 || !b.limiting) continue;
+        const def = m.def(b.type);
+        if (!def || !def.alternatives || !def.alternatives[b.recipe]) continue;
+        const vital = Object.keys(def.outputsPerTick || {}).some((r) => ['rations', 'clean_water'].includes(r));
+        if (!vital || (def.inputsPerTick || {})[b.limiting]) continue;
+        if (await m.act('recipe', { ring: b.ring, slot: b.slot, recipe: null, district: d.id })) {
+          this.mem.events.push(`reverted ${b.type} in ${d.type} from ${b.recipe} (short of ${b.limiting})`);
+        }
+      }
+    }
+  }
+
   // ---- alternative recipes ----------------------------------------------------------------------------------------
   async alternatives() {
     const m = this.m;
@@ -419,14 +441,15 @@ class Ground {
         const def = m.def(b.type);
         const prefs = ALT_PREF[b.type];
         if (!prefs || !def.alternatives || b.resetting || this.g.altBan.includes(b.id)) continue;
+        const scale = b.xscale || 1;
         let pick = null;
         for (const a of prefs) {
           const alt = def.alternatives[a];
           if (!alt || !sim.altUnlocked(alt, { level: d.level, milestones: ms })) continue;
-          if (!Object.entries(alt.inputsPerTick).every(([r, q]) => r === 'energy' || (stock[r] || 0) >= q * 15)) continue;
+          if (!Object.entries(alt.inputsPerTick).every(([r, q]) => r === 'energy' || (stock[r] || 0) >= q * scale * 15)) continue;
           // a line that feeds or waters people only moves to a recipe whose new inputs arrive as fast as it eats them
           const vital = Object.keys(def.outputsPerTick || {}).some((r) => ['rations', 'meals', 'clean_water'].includes(r));
-          if (vital && b.recipe !== a && !Object.entries(alt.inputsPerTick).every(([r, q]) => r === 'energy' || (def.inputsPerTick || {})[r] || m.net(d, r) >= q * this.P.safety)) continue;
+          if (vital && b.recipe !== a && !Object.entries(alt.inputsPerTick).every(([r, q]) => r === 'energy' || (def.inputsPerTick || {})[r] || m.net(d, r) >= q * scale * this.P.safety)) continue;
           pick = a;
         }
         if (pick && b.recipe !== pick && prefs.indexOf(pick) > prefs.indexOf(b.recipe)) await m.act('recipe', { ring: b.ring, slot: b.slot, recipe: pick, district: d.id });
@@ -464,7 +487,8 @@ class Ground {
       : ['machined_parts', 'building_materials', 'alloys', 'clean_water', 'rations', 'meals', 'scrap'];
     for (const r of list) {
       const a = m.amount(core, r);
-      let spare = a >= cap * C.from ? Math.floor(a - cap * C.to) : 0;
+      const draining = ['clean_water', 'rations'].includes(r) && m.v.resources && m.v.resources[r] && m.v.resources[r].net < 0;
+      let spare = !draining && a >= cap * C.from ? Math.floor(a - cap * C.to) : 0;
       if (this.P.convoy) spare = Math.min(spare, Math.floor(sim.convoyLimit(this.config, m.hub, r))); // (the server caps it there anyway)
       if ((have.export[r] || 0) === spare) continue;
       await m.act('contract', { resource: r, side: 'export', amount: Math.max(0, spare) });
@@ -518,24 +542,51 @@ class Ground {
     }
   }
 
+  raidDefenseNeed() {
+    const H = this.config.hazards || {};
+    const raid = (H.types || {}).raid;
+    const req = raid && (raid.requires || []).find((r) => r.kind === 'defense');
+    if (!req) return 0;
+    return Math.ceil(req.amount * (1 + (H.scalingPerHubLevel || 0) * (this.m.hub - 1)));
+  }
+
   // ---- hazards: a forecast is a list of what the Core should hold when it strikes ----------------------------------
   // The stock it asks for is shipped in from the districts (or bought, by the supply step, when nobody has it), and the
   // Free Port's shield is raised whenever the colony holds the goods for it.
   async hazards() {
     const m = this.m;
     const h = m.v.hazard;
-    if (!h || h.state !== 'forecast') return;
-    if (h.shield && !h.shield.enabled && h.shield.have >= h.shield.need && await m.act('shield', { enabled: true })) { this.mem.events.push(`shield raised against ${h.name}`); return; }
-    if (h.shield && !h.shield.enabled && h.shield.have < h.shield.need) await this.topUp(m.core(), { [h.shield.resource]: h.shield.need }, { optional: true });
-    const short = {};
     let needDefense = false;
-    for (const r of h.requirements || []) {
-      if (r.kind === 'stock' && r.resource && r.have < r.need) short[r.resource] = Math.ceil(r.need * 1.1);
-      if (r.kind === 'defense' && r.have < r.need) needDefense = true;
+    if (h && h.state === 'forecast') {
+      if (h.shield && !h.shield.enabled && h.shield.have >= h.shield.need && await m.act('shield', { enabled: true })) { this.mem.events.push(`shield raised against ${h.name}`); return; }
+      if (h.shield && !h.shield.enabled && h.shield.have < h.shield.need) await this.topUp(m.core(), { [h.shield.resource]: h.shield.need }, { optional: true });
+      const short = {};
+      for (const r of h.requirements || []) {
+        if (r.kind === 'stock' && r.resource && r.have < r.need) short[r.resource] = Math.ceil(r.need * 1.1);
+        if (r.kind === 'defense' && r.have < r.need) needDefense = true;
+      }
+      if (Object.keys(short).length) await this.topUp(m.core(), short);
+      // an under-defended rich colony facing a raid buys its shield resource directly on the exchange rather than lose
+      // millions of credits to looting (without writing costShort, so optional shields never spam cannot_afford)
+      if (needDefense && h.shield && !h.shield.enabled && h.shield.have < h.shield.need && m.colony.credits >= 200000) {
+        const x = m.v.exchange;
+        const r = h.shield.resource;
+        const q = x && x.unlocked && x.resources && x.resources[r];
+        const mine = (x && x.orders) || [];
+        if (q && mine.length < this.config.exchange.maxOpenOrders - 1 && !mine.some((o) => o.resource === r && o.side === 'buy')) {
+          const price = Math.round(Math.min(q.ask || q.ref * 1.1, q.ref * 1.25) * 100) / 100;
+          const qty = Math.min(Math.max(1, Math.ceil((h.shield.need - h.shield.have) * 1.5)), this.config.exchange.maxQty);
+          if (price * qty <= m.colony.credits * 0.02 && await m.act('market', { side: 'buy', resource: r, price, qty, ttl: this.config.exchange.ttlOptions[0], district: m.core().id })) {
+            this.mem.events.push(`exchange: buy ${qty} ${r} for raid shield at ${price}`);
+          }
+        }
+      }
     }
-    if (Object.keys(short).length) await this.topUp(m.core(), short);
-    // a colony caught under-defended by a raid builds or expands watch posts instead of being looted repeatedly
-    if (needDefense && !this.settled()) {
+    // proactively maintain watch posts up to the hub's raid defense requirement (including settled colonies, so raids
+    // do not repeatedly loot their treasury)
+    const defNeed = this.raidDefenseNeed();
+    if (!needDefense && m.hub >= 3 && m.v.colony.won && defNeed > 0 && m.v.colony.defense !== undefined && m.v.colony.defense < defNeed) needDefense = true;
+    if (needDefense) {
       const core = m.core();
       const pending = m.orders(core).some((o) => (o.kind === 'build' || o.kind === 'replace' || o.kind === 'expand') && o.data && o.data.type === 'watch_post');
       if (!pending) {

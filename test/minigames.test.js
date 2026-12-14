@@ -152,6 +152,25 @@ test('sweep: reading corrupted sectors spends integrity, then loses', () => only
   assert.deepEqual(res.session.game.corrupted, bad);
 }));
 
+test('sweep: laid boards are logically solvable from the opening click', () => {
+  for (const L of G.games.sweep.levels) {
+    const start = Math.floor(L.height / 2) * L.width + Math.floor(L.width / 2);
+    const bad = mini.sweepLayout(L, start);
+    assert.equal(bad.length, L.bad);
+    assert.ok(!bad.includes(start));
+    const nb = Array.from({ length: L.width * L.height }, (_, i) => {
+      const x = i % L.width, y = Math.floor(i / L.width), out = [];
+      for (let dy = -1; dy <= 1; dy++) for (let dx = -1; dx <= 1; dx++) {
+        if (!dx && !dy) continue;
+        const nx = x + dx, ny = y + dy;
+        if (nx >= 0 && ny >= 0 && nx < L.width && ny < L.height) out.push(ny * L.width + nx);
+      }
+      return out;
+    });
+    assert.equal(mini.sweepScore(L.width, L.height, new Set(bad), start, nb), L.width * L.height - L.bad, `sweep ${L.width}x${L.height} (${L.bad} bad)`);
+  }
+});
+
 test('relay: the scrambled grid does not hold; the server accepts a working layout and refuses a broken one', () => only('relay', () => {
   const c = colony({ standing: 500 });
   const r = mini.start(c.row(), {}, NOON, 1);

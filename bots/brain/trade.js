@@ -18,8 +18,8 @@ class Trade {
     for (const k of ['sold', 'bought', 'soldFilled', 'boughtFilled', 'surfaceSold', 'surfaceBought']) if (!Number.isFinite(this.t[k])) this.t[k] = 0;
   }
 
-  isOrbital(g) { return !!this.config.resources[g].orbitalTrade; }
-  isTrade(g) { return !!this.config.resources[g].trade; }
+  isOrbital(g) { return !!(this.config.resources[g] && this.config.resources[g].orbitalTrade); }
+  isTrade(g) { return !!(this.config.resources[g] && this.config.resources[g].trade); }
   market() { return this.m.v.orbital.market; }
   station() { return this.m.v.orbital.station; }
   sd() { return this.m.v.views[this.station().districtId]; }
@@ -38,9 +38,11 @@ class Trade {
     if (!squeezed && (mode === 'trade' || mode === 'any' || (mode === 'orbital' && !out.length && this.mem.orbitalSoldNothingFor > 2000))) {
       const fp = m.byType('freeport');
       const keep = new Set([...LAUNCH_INPUTS, ...LAUNCH_GOODS]);
-      const pool = fp ? Object.keys(this.config.resources).filter((g) => this.isTrade(g) && !keep.has(g)).map((g) => [g, m.amount(fp, g) + m.amount(m.core(), g) + m.amount(this.sd(), g)]) : [];
-      // the launch inputs are fair game too, once the station is up, when there is plenty
-      for (const g of LAUNCH_INPUTS) if (fp) pool.push([g, Math.max(0, m.amount(fp, g) - 200)]);
+      const sellKeep = this.P.orbitSell.keep || 0;
+      const sdSpare = (g) => Math.max(0, m.amount(this.sd(), g) - sellKeep);
+      const pool = fp ? Object.keys(this.config.resources).filter((g) => this.isTrade(g) && !keep.has(g)).map((g) => [g, m.amount(fp, g) + m.amount(m.core(), g) + sdSpare(g)]) : [];
+      // the launch inputs are fair game too, once the station is up, when there is plenty (or already sitting on the station)
+      for (const g of LAUNCH_INPUTS) if (fp) pool.push([g, Math.max(0, m.amount(fp, g) - 200) + sdSpare(g)]);
       pool.sort((a, b) => b[1] - a[1]);
       const already = (this.mem.selling || []).filter((g) => this.isTrade(g) && pool.some(([x, n]) => x === g && n >= 5));
       const pick = already.length ? already : pool.filter(([, n]) => n >= 30).slice(0, 1).map(([g]) => g);
@@ -123,6 +125,8 @@ class Trade {
     const mk = this.market();
     const B = this.P.orbitBuy;
     if (!mk || !B || !this.G.every(40)) return;
+    // a 6-slot station cannot craft ring3's goods until storage level 2: save credits for that upgrade first
+    if (this.station().storage.level < 2 && m.colony.credits < (((this.config.orbital || {}).storage || {}).levels?.[2]?.cost?.credits || 250000) + 50000) return;
     const mine = mk.orders || [];
     if (mine.length >= mk.maxOpenOrders - 1) return;
     const held = new Set(this.station().storage.slots.filter((s) => s.resource).map((s) => s.resource));

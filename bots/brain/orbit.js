@@ -59,7 +59,7 @@ class Orbit {
     }
     const total = Object.values(cargo).reduce((a, b) => a + b, 0);
     // a trip is worth making for a decent load, or for whatever orbital goods there are (they come a few at a time)
-    const orbitalGoods = Object.keys(cargo).some((r) => this.config.resources[r].orbitalTrade);
+    const orbitalGoods = Object.keys(cargo).some((r) => this.config.resources[r] && this.config.resources[r].orbitalTrade);
     if (!total || (!orbitalGoods && total < 50)) return;
     if (await m.act('project-contribute', { ship: ship.id, cargo })) this.mem.events.push(`ship ${ship.num} to the global project with ${Object.entries(cargo).map(([r, q]) => `${q} ${r}`).join(', ')}`);
   }
@@ -120,8 +120,10 @@ class Orbit {
     const keep = this.keepSet();
     const cap = this.st.storage.cap;
     for (const s of this.slots()) {
-      if (!s.resource || s.state !== 'open' || keep.has(s.resource) || (this.isRare(s.resource) && s.amount >= 1)) continue;
-      if (s.amount < cap * 0.9 && s.amount >= 1) continue;
+      if (!s.resource || s.state !== 'open' || keep.has(s.resource)) continue;
+      const deadRare = this.isRare(s.resource) && !this.foundryMode() && !this.P.sink;
+      if (this.isRare(s.resource) && s.amount >= 1 && !deadRare) continue;
+      if (!deadRare && s.amount < cap * 0.9 && s.amount >= 1) continue;
       if (this.m.routes().some((r) => r.resource === s.resource && (r.toDistrict === this.st.districtId || r.fromDistrict === this.st.districtId))) continue;
       if (!this.m.can(this.sd, this.O.storage.rebuildCost)) return;
       if (await this.m.act('jettison', { slot: s.idx })) { this.mem.events.push(`jettisoned ${s.amount} ${s.resource} (unwanted)`); await this.m.act('rebuild-slot', { slot: s.idx }); }
@@ -162,8 +164,8 @@ class Orbit {
     const sellLot = (this.P.orbitSell && this.P.orbitSell.lot && this.P.orbitSell.lot[1]) || 10;
     const sellLow = Math.max(20, sellKeep + sellLot * 2);
     const sellTarget = Math.max(120, sellLow + 100);
-    for (const g of this.mem.selling || []) if (!this.config.resources[g].orbitalOnly) up(g, sellLow, sellTarget);
-    for (const g of Object.keys(this.projectNeeds())) if (!this.config.resources[g].orbitalOnly) up(g, 50, 400);
+    for (const g of this.mem.selling || []) if (!(this.config.resources[g] && this.config.resources[g].orbitalOnly)) up(g, sellLow, sellTarget);
+    for (const g of Object.keys(this.projectNeeds())) if (!(this.config.resources[g] && this.config.resources[g].orbitalOnly)) up(g, 50, 400);
     // orbital goods an expansion on the ground is waiting for, from what the launch does not need
     const reserve = m.launchReserve();
     for (const [r, x] of Object.entries(this.mem.orbitDown || {})) {
@@ -482,7 +484,7 @@ class Orbit {
     const next = plan.find((k) => !this.o.bought.includes(k));
     if (!next) return;
     const ship = this.ships().find((x) => x.state === 'docked' && x.level === 1);
-    const cost = next === 'storage' ? (this.O.storage.levels[st.storage.level + 1] || {}).cost
+    const cost = next === 'storage' ? (st.storage.level < 2 ? (this.O.storage.levels[2] || {}).cost : null)
       : next === 'storage3' ? (st.storage.level < 3 ? (this.O.storage.levels[3] || {}).cost : null)
         : next === 'links' ? (this.O.links.levels[st.links.level + 1] || {}).cost
           : next === 'ship' ? (ship ? (this.O.dropships.levels[2] || {}).cost : null) : (this.ships().length < this.O.dropships.max ? this.O.dropships.buildCost : null);

@@ -127,19 +127,26 @@ class Endgame {
     return null;
   }
 
+  async launchRoutes(core, fp) {
+    const m = this.m;
+    const G = this.G;
+    if (!fp || !G.every(5)) return;
+    const B = m.config.buildings;
+    const hold = m.hasBuilt('orbital_command') || m.ordered('orbital_command') ? {} : B.orbital_command.cost;
+    const goods = this.P.settle && m.v.orbital.station ? ['frames', 'fittings'] : LAUNCH_GOODS;
+    for (const r of goods) {
+      const keep = (hold[r] || 0) + 10;
+      const cur = m.route(fp, core, r);
+      if (!cur || cur.reserve !== keep) await G.routes([['freeport', 'core', r, 12, keep]]);
+    }
+  }
+
   async launchChain(core, fp) {
     const m = this.m;
     const G = this.G;
     const B = m.config.buildings;
     const built = (t) => m.hasBuilt(t);
     const ordered = (t) => m.ordered(t);
-    // finished launch goods go to the Core, except what the command center still has to be paid with
-    const hold = built('orbital_command') || ordered('orbital_command') ? {} : B.orbital_command.cost;
-    if (G.every(5)) for (const r of LAUNCH_GOODS) {
-      const keep = (hold[r] || 0) + 10;
-      const cur = m.route(fp, core, r);
-      if (!cur || cur.reserve !== keep) await G.routes([['freeport', 'core', r, 12, keep]]);
-    }
     if (!built('orbital_command') && !ordered('orbital_command') && fp.level >= 5) {
       const pos = G.place(fp, 'orbital_command', { plot: 4, reserved: [] });
       if (!pos) G.missing(fp, 'orbital_command');
@@ -231,6 +238,7 @@ class Endgame {
       }
     }
     await this.missions(m.byType('freeport'));
+    if (m.v.orbital.unlocked) await this.launchRoutes(m.core(), m.byType('freeport'));
     if (m.v.orbital.unlocked && !m.v.orbital.station) await this.launchChain(m.core(), m.byType('freeport'));
     else if (m.v.orbital.station && !this.P.settle) { // (a settled profile launches nothing more)
       await this.cycle();

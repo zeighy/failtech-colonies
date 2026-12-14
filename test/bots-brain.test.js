@@ -415,3 +415,182 @@ test('switching an existing bot to moneypit applies on heartbeat, clears stale p
   await new Sink(w.m, { events: [] }, profiles.get('moneypit'), rngFrom(1)).turn();
   assert.deepEqual(w.calls.map((c) => [c.route, c.body.slot === undefined ? c.body.resource : c.body.slot]), [['jettison', 3], ['rebuild-slot', 3], ['orbit-market', 'null_alloy']], JSON.stringify(w.calls));
 });
+
+test('Trade.orbitSell ignores non-resource inputs like energy during active foundry runs, sells station LAUNCH_INPUTS, and pauses orbitBuy at storage level 1', async () => {
+  const goods = [
+    { resource: 'phase_cells', reference: 1400, band: [700, 2800], asks: [], bids: [] },
+    { resource: 'tool_steel', reference: 68, band: [34, 136], asks: [{ price: 60, qty: 20, mine: false }], bids: [] },
+    { resource: 'curios', reference: 30, band: [15, 60], asks: [{ price: 25, qty: 20, mine: false }], bids: [] },
+  ];
+  const market = { maxOpenOrders: 10, maxQty: 1000, ttlOptions: [100, 300, 1000], orders: [], goods };
+  // active foundry run (whose inputsPerTick includes 'energy') must not throw in Trade.isTrade
+  let w = world({
+    places: { freeport: { resources: { precision_tools: 400 } }, core: { resources: {} } },
+    station: { slots: [['power_cells', 200], ['frames', 300], ['fittings', 200], ['phase_cells', 10]], size: 9 },
+    market,
+  });
+  let mem = { events: [], orbit: { run: { good: 'resonators', fetch: {} } } };
+  let t = new Trade(w.m, mem, profiles.get('broker'), new Ground(w.m, mem, profiles.get('broker')), rngFrom(1));
+  await t.orbitSell();
+  assert.ok(w.calls.some((c) => c.route === 'orbit-market' && c.body.side === 'sell' && c.body.resource === 'phase_cells'), JSON.stringify(w.calls));
+  assert.ok(w.calls.some((c) => c.route === 'route' && c.body.resource === 'precision_tools'), JSON.stringify(w.calls));
+
+  // porter with LAUNCH_INPUTS already on the station sells them even when Free Port holds < 200
+  w = world({
+    places: { freeport: { resources: { tool_steel: 50, curios: 40 } }, core: { resources: {} } },
+    station: { slots: [['frames', 800], ['power_cells', 250], ['fittings', 400], ['tool_steel', 414], ['curios', 130]], size: 9 },
+    market,
+  });
+  mem = { events: [] };
+  t = new Trade(w.m, mem, profiles.get('porter'), new Ground(w.m, mem, profiles.get('porter')), rngFrom(1));
+  assert.deepEqual(t.chooseSelling(), ['tool_steel']);
+  await t.orbitSell();
+  assert.ok(w.calls.some((c) => c.route === 'orbit-market' && c.body.side === 'sell' && c.body.resource === 'tool_steel'), JSON.stringify(w.calls));
+
+  // 6-slot station (storage level 1) pauses discretionary orbitBuy until credits cover storage level 2
+  w = world({ station: { slots: [['curios', 10]], size: 6 }, market, credits: 120000 });
+  mem = { events: [] };
+  t = new Trade(w.m, mem, profiles.get('scavenger'), new Ground(w.m, mem, profiles.get('scavenger')), rngFrom(1));
+  await t.orbitBuy();
+  assert.equal(w.calls.length, 0, 'level 1 station with 120k credits saves for storage level 2 instead of orbitBuy');
+  w.m.v.orbital.station.storage.level = 2;
+  await t.orbitBuy();
+  assert.ok(w.calls.some((c) => c.route === 'orbit-market' && c.body.side === 'buy'), JSON.stringify(w.calls));
+});
+
+test('survival: kitchens pause on rations shortage, starved vital alts revert, scaled alt checks, and draining food is not exported', async () => {
+  const { m, calls } = world({
+    places: {
+      core: {
+        resources: { rations: { amount: 2000, net: -15 }, meals: { amount: 500, net: 10 }, biomass: { amount: 150, net: 10 }, clean_water: { amount: 5000, net: 10 } },
+        buildings: [
+          { id: 1, type: 'kitchen', ring: 2, slot: 0, paused: false },
+          { id: 2, type: 'hydroponics_bay', ring: 1, slot: 0, paused: false, recipe: 'biomass_feed', eff: 0.2, limiting: 'biomass', xscale: 2.6 },
+          { id: 3, type: 'hydroponics_bay', ring: 1, slot: 1, paused: false, recipe: null, xscale: 2.6 },
+        ],
+      },
+    },
+  });
+  m.v.resources = { clean_water: { amount: 5000, net: 10, cap: 20000 }, rations: { amount: 2000, net: -15, cap: 20000 } };
+  m.v.doom = { phase: 'depleting', ticks: 130, resources: ['rations'] };
+  m.v.milestones = { pits: true, greenbelt: true, stacks: true };
+  const mem = { events: [] };
+  const G = new Ground(m, mem, profiles.get('broker'));
+  const S = new Supply(m, mem, profiles.get('broker'), G);
+
+  // capPause pauses kitchen during rations doom
+  await S.capPause();
+  assert.ok(calls.some((c) => c.route === 'toggle' && c.body.ring === 2 && c.body.slot === 0 && c.body.paused === true), JSON.stringify(calls));
+
+  // revertStarvedAlts drops starved hydroponics_bay back to base recipe
+  calls.length = 0;
+  await G.revertStarvedAlts();
+  assert.ok(calls.some((c) => c.route === 'recipe' && c.body.ring === 1 && c.body.slot === 0 && c.body.recipe === null), JSON.stringify(calls));
+
+  // alternatives() scales biomass requirement by xscale (6 * 2.6 = 15.6/tick > net 10), so building #3 does not switch
+  calls.length = 0;
+  await G.alternatives();
+  assert.ok(!calls.some((c) => c.route === 'recipe' && c.body.ring === 1 && c.body.slot === 1), JSON.stringify(calls));
+
+  // contracts() does not export rations while rations net < 0, even on moneypit
+  calls.length = 0;
+  m.core().resources.rations = { amount: 15000, net: -10 };
+  m.v.resources.rations = { amount: 15000, net: -10, cap: 20000, ticksLeft: 1500 };
+  m.v.contracts = { export: {}, import: {} };
+  m.v.market = { prices: { clean_water: { buy: 3 }, rations: { buy: 3 } } };
+  await new Ground(m, { events: [] }, profiles.get('moneypit')).contracts();
+  assert.ok(!calls.some((c) => c.route === 'contract' && c.body.side === 'export' && c.body.resource === 'rations'), JSON.stringify(calls));
+});
+
+test('urgent wanted expansions beat routine plan items, bypass launchSaving and settled(), and raid defense protects rich and settled colonies', async () => {
+  const { Reorg } = require('../bots/brain/reorg');
+  const cost = { frames: 12, fittings: 8 };
+  const { m, calls } = world({
+    station: { slots: [['power_cells', 200]] },
+    places: {
+      core: {
+        resources: { scrap: 2000, machined_parts: 200, frames: 100, fittings: 100 },
+        buildings: [
+          { id: 1, type: 'parts_assembler', ring: 1, slot: 0, level: 2, xnext: { level: 3, cost } },
+          { id: 2, type: 'hydroponics_bay', ring: 1, slot: 1, level: 2, xnext: { level: 3, cost } },
+          { id: 3, type: 'watch_post', ring: 1, slot: 2, level: 2, xscale: 1.4, eff: 1, mult: 1, xnext: { level: 3, cost: { frames: 12 } } },
+        ],
+      },
+      freeport: {},
+    },
+    credits: 5000000,
+    colony: { defense: 5 },
+  });
+  m.v.doom = { phase: 'depleting', ticks: 150, resources: ['rations'] };
+  m.v.resources.rations = { amount: 1500, net: -10, cap: 20000 };
+  // moneypit (settled) + launchSaving active: urgent hydroponics_bay is prioritized over routine parts_assembler and expands
+  const mem = { events: [], launchSaving: true, launchShort: { frames: 500 }, wanted: { '1:parts_assembler': 1000, '1:hydroponics_bay': 1000 } };
+  const G = new Ground(m, mem, profiles.get('moneypit'));
+  const S = new Supply(m, mem, profiles.get('moneypit'), G);
+  await S.wanted();
+  assert.ok(calls.some((c) => c.route === 'expand' && c.body.ring === 1 && c.body.slot === 1), JSON.stringify(calls));
+
+  // proactive raid defense flags watch_post when defense (5) < Hub 5 requirement (11), even on settled colony without a forecast;
+  // and during a raid forecast, a rich colony buys field_kits shield on the exchange without touching costShort
+  calls.length = 0;
+  mem.wanted = {};
+  mem.costShort = {};
+  m.v.exchange = { unlocked: true, orders: [], resources: { field_kits: { ref: 200, ask: 210 } } };
+  m.v.hazard = {
+    type: 'raid', state: 'forecast', name: 'Raid',
+    shield: { resource: 'field_kits', need: 17, have: 0, enabled: false },
+    requirements: [{ kind: 'defense', need: 11, have: 5 }],
+  };
+  await G.hazards();
+  assert.ok(calls.some((c) => c.route === 'market' && c.body.side === 'buy' && c.body.resource === 'field_kits'), JSON.stringify(calls));
+  assert.equal(Object.keys(mem.costShort).length, 0, 'shield buy never raises cannot_afford');
+  assert.ok(calls.some((c) => c.route === 'build' && c.body.type === 'watch_post') || Object.keys(mem.wanted).some((k) => k.endsWith(':watch_post')));
+
+  // Reorg never demolishes a watch_post when removing it leaves defense below raidDefenseNeed()
+  m.core().buildings.push({ id: 4, type: 'watch_post', ring: 1, slot: 3, level: 1, xscale: 1, eff: 1, mult: 1 });
+  m.core().buildings.push({ id: 5, type: 'watch_post', ring: 1, slot: 4, level: 1, xscale: 1, eff: 1, mult: 1 });
+  const R = new Reorg(m, { events: [], reorg: { done: 0, last: {} } }, profiles.get('porter'), G);
+  assert.equal(R.victim(m.core(), 'hydroponics_bay'), null, 'extra watch_posts needed for Hub 5 defense are protected from Reorg');
+
+  // full Free Port short on power requests its existing expandable fuel_generator rather than nonexistent solar_array
+  const fp = m.byType('freeport');
+  fp.energy = { satisfaction: 0.6 };
+  fp.resources = { fuel: { amount: 500, net: 10 }, frames: { amount: 100, net: 0 } };
+  fp.buildings = [{ id: 99, type: 'fuel_generator', ring: 2, slot: 0, level: 2, paused: false, xnext: { level: 3, cost: { frames: 8 } } }];
+  G.roomFor = () => null;
+  mem.wanted = {};
+  await G.power();
+  assert.ok(mem.wanted[`${fp.id}:fuel_generator`], JSON.stringify(mem.wanted));
+});
+
+test('Endgame keeps post-station launch routes running, Orbit purges dead rares on porter, and Orbit.upgrades handles level-2 storage cleanly', async () => {
+  const { Endgame } = require('../bots/brain/endgame');
+  // post-station launch routes still get created for frames, fittings, modules
+  let w = world({
+    places: { freeport: { level: 5, resources: { frames: 300, fittings: 300, modules: 300 } }, core: { level: 5 } },
+    station: { slots: [['power_cells', 200], ['frames', 400], ['fittings', 300], ['echo_quartz', 54]], size: 9 },
+  });
+  let mem = { events: [] };
+  let G = new Ground(w.m, mem, profiles.get('porter'));
+  await new Endgame(w.m, mem, profiles.get('porter'), G, rngFrom(1)).launchRoutes(w.m.core(), w.m.byType('freeport'));
+  const routed = w.calls.filter((c) => c.route === 'route').map((c) => c.body.resource).sort();
+  assert.deepEqual(routed, ['fittings', 'frames', 'modules']);
+
+  // porter (non-foundry, non-sink) purges dead rare slots left over from a previous profile
+  w.calls.length = 0;
+  const o = new Orbit(w.m, { events: [] }, profiles.get('porter'), G);
+  await o.purge();
+  assert.ok(w.calls.some((c) => c.route === 'jettison' && c.body.slot === 3), JSON.stringify(w.calls));
+
+  // station already at storage level 2 marks 'storage' bought instead of asking for level 3 ahead of ship/links/ship2
+  w = world({
+    station: { slots: [['power_cells', 200], ['frames', 400], ['fittings', 300]], size: 9 },
+    credits: 1000000,
+  });
+  w.m.v.orbital.station.storage.level = 2;
+  mem = { events: [] };
+  const o2 = new Orbit(w.m, mem, profiles.get('broker'), new Ground(w.m, mem, profiles.get('broker')));
+  await o2.upgrades();
+  assert.ok(mem.orbit.bought.includes('storage'), 'level 2 already owned: storage marked done');
+  assert.equal(mem.orbit.saving.still_frames, undefined, 'does not jump to storage3 before ship/links/ship2');
+});
