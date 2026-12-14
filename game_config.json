@@ -5137,7 +5137,7 @@
     }
   },
   "minigames": {
-    "description": "Trace recovery: puzzles that earn successful recovery attempts (the same as a Data Recovery rig's) when solved: `progressByLevel[level]` of them, by the level played (L1..L5; the last entry covers any higher level). Open once the colony has read its first data packet. One free play a day (resets at midnight, server time, or in `timezone` when set, an IANA name like America/Toronto); further plays cost `cost` spendable standing, at most `paidPerDay` a day. Each game keeps its own difficulty per colony: `promoteAfter` wins in a row move it up a level, `demoteAfter` losses in a row move it down. Levels are meant to be even steps, mostly one change each (2026-11-13 first pass, from a simulated careful player: cipher spare guesses over a perfect solver about 4.9/4.4/3.4/3.0/2.0; sweep perfect-play wins about 100/98/92/87/78%; relay seconds per tile 9.6/7.5/5.8/5.5/4.5). Parity and splice (2026-11-18) are untuned first guesses: splice averages 1.1/1.2/1.5/1.7/1.9 pieces that fit after each piece; parity only deals grids a line-by-line reasoner can finish from the visible clues. Check real win rates with `npm run minigames:report`.",
+    "description": "Trace recovery: puzzles that earn successful recovery attempts (the same as a Data Recovery rig's) when solved: `progressByLevel[level]` of them, by the level played (L1..L5; the last entry covers any higher level). Open once the colony has read its first data packet. One free play a day (resets at midnight, server time, or in `timezone` when set, an IANA name like America/Toronto); further plays cost `cost` spendable standing, at most `paidPerDay` a day. Each game keeps its own difficulty per colony: `promoteAfter` wins in a row move it up a level, `demoteAfter` losses in a row move it down. Levels are meant to be even steps, mostly one change each (2026-12-13 tuned from live report: relay intentionally kept as an accessible breather; sweep prefers guess-free layouts and eases L1-L2; cipher bridges L3-L4 via 4x7 and 5x5; parity trims L4-L5 to 8x8/9x9 for shorter sessions; splice tightens L1-L4 clocks). Check real win rates with `npm run minigames:report`.",
     "progressByLevel": [1, 1, 2, 2, 3],
     "cost": 50,
     "freePerDay": 1,
@@ -5152,20 +5152,20 @@
         "levels": [
           { "length": 4, "symbols": 5, "guesses": 9, "timeLimitSec": 300 },
           { "length": 4, "symbols": 6, "guesses": 9, "timeLimitSec": 300 },
-          { "length": 4, "symbols": 6, "guesses": 8, "timeLimitSec": 300 },
-          { "length": 5, "symbols": 6, "guesses": 8, "timeLimitSec": 300 },
-          { "length": 5, "symbols": 6, "guesses": 7, "timeLimitSec": 300 }
+          { "length": 4, "symbols": 7, "guesses": 9, "timeLimitSec": 300 },
+          { "length": 5, "symbols": 5, "guesses": 8, "timeLimitSec": 300 },
+          { "length": 5, "symbols": 6, "guesses": 8, "timeLimitSec": 300 }
         ]
       },
       "sweep": {
         "name": "Sector Sweep",
         "blurb": "Read every clean sector of the drive. A number tells you how many corrupted sectors touch it. Reading a corrupted one costs integrity.",
         "levels": [
-          { "width": 7, "height": 7, "bad": 7, "integrity": 2, "timeLimitSec": 300 },
-          { "width": 8, "height": 8, "bad": 10, "integrity": 2, "timeLimitSec": 300 },
-          { "width": 9, "height": 9, "bad": 16, "integrity": 2, "timeLimitSec": 360 },
-          { "width": 9, "height": 9, "bad": 13, "integrity": 1, "timeLimitSec": 360 },
-          { "width": 9, "height": 9, "bad": 14, "integrity": 1, "timeLimitSec": 360 }
+          { "width": 7, "height": 7, "bad": 6, "integrity": 3, "timeLimitSec": 300 },
+          { "width": 8, "height": 8, "bad": 9, "integrity": 3, "timeLimitSec": 300 },
+          { "width": 9, "height": 9, "bad": 13, "integrity": 2, "timeLimitSec": 360 },
+          { "width": 9, "height": 9, "bad": 15, "integrity": 2, "timeLimitSec": 360 },
+          { "width": 10, "height": 10, "bad": 18, "integrity": 1, "timeLimitSec": 360 }
         ]
       },
       "relay": {
@@ -5185,22 +5185,22 @@
         "blurb": "Rebuild the corrupted block. The checksums give the runs of intact cells in each row and column, in order. A ? checksum was lost.",
         "minSolveSec": 4,
         "levels": [
-          { "size": 5, "hidden": 0, "commits": 3, "density": 0.6, "timeLimitSec": 240 },
-          { "size": 6, "hidden": 0, "commits": 3, "density": 0.58, "timeLimitSec": 300 },
-          { "size": 8, "hidden": 0, "commits": 3, "density": 0.56, "timeLimitSec": 420 },
-          { "size": 10, "hidden": 2, "commits": 3, "density": 0.55, "timeLimitSec": 600 },
-          { "size": 10, "hidden": 4, "commits": 2, "density": 0.55, "timeLimitSec": 600 }
+          { "size": 5, "hidden": 0, "commits": 3, "density": 0.6, "timeLimitSec": 180 },
+          { "size": 6, "hidden": 0, "commits": 3, "density": 0.58, "timeLimitSec": 210 },
+          { "size": 7, "hidden": 1, "commits": 3, "density": 0.57, "timeLimitSec": 270 },
+          { "size": 8, "hidden": 2, "commits": 3, "density": 0.56, "timeLimitSec": 330 },
+          { "size": 9, "hidden": 3, "commits": 2, "density": 0.55, "timeLimitSec": 390 }
         ]
       },
       "splice": {
         "name": "Log Splice",
         "blurb": "Chain the log back together from BEGIN to END. Each piece starts with the last symbols of the one before it. Some pieces are not from this log.",
         "levels": [
-          { "pieces": 5, "decoys": 0, "overlap": 2, "symbols": 5, "attempts": 3, "timeLimitSec": 240 },
-          { "pieces": 6, "decoys": 1, "overlap": 2, "symbols": 4, "attempts": 3, "timeLimitSec": 240 },
-          { "pieces": 7, "decoys": 1, "overlap": 1, "symbols": 6, "attempts": 3, "timeLimitSec": 300 },
-          { "pieces": 8, "decoys": 2, "overlap": 1, "symbols": 6, "attempts": 3, "timeLimitSec": 300 },
-          { "pieces": 9, "decoys": 2, "overlap": 1, "symbols": 5, "attempts": 2, "timeLimitSec": 360 }
+          { "pieces": 5, "decoys": 0, "overlap": 2, "symbols": 5, "attempts": 3, "timeLimitSec": 120 },
+          { "pieces": 6, "decoys": 1, "overlap": 2, "symbols": 4, "attempts": 3, "timeLimitSec": 135 },
+          { "pieces": 7, "decoys": 2, "overlap": 1, "symbols": 6, "attempts": 3, "timeLimitSec": 150 },
+          { "pieces": 8, "decoys": 2, "overlap": 1, "symbols": 6, "attempts": 3, "timeLimitSec": 180 },
+          { "pieces": 9, "decoys": 2, "overlap": 1, "symbols": 5, "attempts": 2, "timeLimitSec": 240 }
         ]
       }
     }

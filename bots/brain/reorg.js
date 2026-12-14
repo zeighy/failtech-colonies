@@ -57,6 +57,10 @@ class Reorg {
       if (!surplus && !idle && !capped) continue;
       // what it makes must still be coming in (or be plentiful) without it
       const eff = Math.max(0, Math.min(1, b.eff === undefined ? 1 : b.eff)) * (b.mult || 1);
+      if (bd.defense && m.v.colony.defense !== undefined && this.G.raidDefenseNeed) {
+        const loss = bd.defense * eff * (b.xscale || 1);
+        if (m.v.colony.defense - loss < this.G.raidDefenseNeed()) continue;
+      }
       let fine = true;
       for (const [r, q] of Object.entries(bd.outputsPerTick || {})) {
         if (r === 'energy') { const e = d.energy || {}; if ((e.supply || 0) - q * eff < (e.demand || 0) * 1.1) fine = false; continue; }
@@ -97,7 +101,15 @@ class Reorg {
   async turn() {
     const m = this.m;
     const wanted = this.mem.wanted || {};
-    for (const [k, at] of Object.entries(wanted)) {
+    const prioOf = (type) => {
+      const def = m.def(type);
+      if (!def) return 0;
+      if (def.essential || def.type === 'generator') return 2;
+      if (type === 'watch_post') return 1;
+      return 0;
+    };
+    const entries = Object.entries(wanted).sort((a, b) => prioOf(b[0].split(':')[1]) - prioOf(a[0].split(':')[1]));
+    for (const [k, at] of entries) {
       if (m.tick - at > 40) { delete wanted[k]; continue; }
       const [did, type] = k.split(':');
       const d = m.v.views[did];

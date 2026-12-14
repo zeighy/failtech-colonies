@@ -77,6 +77,70 @@ const around = (w, h, i) => {
   }
   return out;
 };
+// How many safe cells standard minesweeper deduction (single-cell + subset rules) opens from `start` without guessing.
+function sweepScore(w, h, bad, start, nb) {
+  const n = w * h, open = new Uint8Array(n), flag = new Uint8Array(n), clues = new Uint8Array(n);
+  let openN = 0, flagN = 0;
+  for (let i = 0; i < n; i++) { let c = 0; for (const j of nb[i]) if (bad.has(j)) c++; clues[i] = c; }
+  const reveal = (c) => {
+    const todo = [c];
+    while (todo.length) {
+      const i = todo.pop();
+      if (open[i] || bad.has(i)) continue;
+      open[i] = 1; openN++;
+      if (!clues[i]) for (const j of nb[i]) if (!open[j] && !flag[j]) todo.push(j);
+    }
+  };
+  reveal(start);
+  for (;;) {
+    let changed = false;
+    const front = [];
+    for (let i = 0; i < n; i++) {
+      if (!open[i] || !clues[i]) continue;
+      const unk = []; let fl = 0;
+      for (const j of nb[i]) { if (flag[j]) fl++; else if (!open[j]) unk.push(j); }
+      if (!unk.length) continue;
+      const rem = clues[i] - fl;
+      if (rem === 0) { for (const j of unk) reveal(j); changed = true; }
+      else if (rem === unk.length) { for (const j of unk) if (!flag[j]) { flag[j] = 1; flagN++; } changed = true; }
+      else front.push({ unk, rem });
+    }
+    if (changed) continue;
+    if (flagN === bad.size) return n - bad.size;
+    for (let a = 0; a < front.length && !changed; a++) {
+      const A = front[a];
+      for (let b = 0; b < front.length; b++) {
+        const B = front[b];
+        if (A.unk.length >= B.unk.length || !A.unk.every((x) => B.unk.includes(x))) continue;
+        const diff = B.unk.filter((x) => !A.unk.includes(x));
+        const drem = B.rem - A.rem;
+        if (drem === 0) { for (const j of diff) reveal(j); changed = true; break; }
+        if (drem === diff.length) { for (const j of diff) if (!flag[j]) { flag[j] = 1; flagN++; } changed = true; break; }
+      }
+    }
+    if (!changed) break;
+  }
+  return openN;
+}
+// Lay corrupted sectors away from the opening click, preferring a layout a careful player can finish without guessing.
+function sweepLayout(L, cell) {
+  const n = L.width * L.height;
+  const nb = Array.from({ length: n }, (_, i) => around(L.width, L.height, i));
+  const keep = new Set([cell, ...nb[cell]]);
+  let base = [...Array(n).keys()].filter((i) => !keep.has(i));
+  if (base.length < L.bad) base = [...Array(n).keys()].filter((i) => i !== cell);
+  const safeTotal = n - L.bad;
+  let best = null, bestScore = -1;
+  for (let t = 0; t < 80; t++) {
+    const pool = base.slice();
+    for (let i = pool.length - 1; i > 0; i--) { const j = ri(i + 1); [pool[i], pool[j]] = [pool[j], pool[i]]; }
+    const pick = pool.slice(0, L.bad);
+    const sc = sweepScore(L.width, L.height, new Set(pick), cell, nb);
+    if (sc >= safeTotal) return pick.sort((a, b) => a - b);
+    if (sc > bestScore) { bestScore = sc; best = pick; }
+  }
+  return best.sort((a, b) => a - b);
+}
 const sweep = {
   // The board is laid on the first read, away from it (and its neighbours where there is room), so the first read is safe.
   make() { return { secret: { bad: null }, state: { open: {}, blown: [], hits: 0 } }; },
@@ -88,13 +152,7 @@ const sweep = {
     const n = L.width * L.height, cell = toInt(input && input.cell);
     if (Number.isNaN(cell) || cell < 0 || cell >= n) return { error: 'No such sector.' };
     if (st.open[cell] !== undefined || st.blown.includes(cell)) return { error: 'That sector has been read.' };
-    if (!sec.bad) {
-      const keep = new Set([cell, ...around(L.width, L.height, cell)]);
-      let pool = [...Array(n).keys()].filter((i) => !keep.has(i));
-      if (pool.length < L.bad) pool = [...Array(n).keys()].filter((i) => i !== cell);
-      for (let i = pool.length - 1; i > 0; i--) { const j = ri(i + 1); [pool[i], pool[j]] = [pool[j], pool[i]]; }
-      sec.bad = pool.slice(0, L.bad).sort((a, b) => a - b);
-    }
+    if (!sec.bad) sec.bad = sweepLayout(L, cell);
     const bad = new Set(sec.bad);
     if (bad.has(cell)) {
       st.blown.push(cell); st.hits++;
@@ -458,4 +516,4 @@ function view(c, now = Date.now()) {
   };
 }
 
-module.exports = { stepsFor, paritySolve, parityClues, spliceChains, BEGIN, END, start, move, quit, view, dayKey, nextReset, relayValid, turn, standing, unlocked, GAMES };
+module.exports = { stepsFor, paritySolve, parityClues, spliceChains, sweepScore, sweepLayout, BEGIN, END, start, move, quit, view, dayKey, nextReset, relayValid, turn, standing, unlocked, GAMES };
